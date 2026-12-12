@@ -25,12 +25,6 @@ The initial command contract is:
 
 When Matrixdrome shows numbered search results, reply with `!pick` followed by the number you want:
 
-```text
-!play beatles all my roving
-# After the bot lists numbered tracks:
-!pick 2
-```
-
 Use the number shown beside the result. This works for track results from `!play` and `!next`, artist results from `!disco`, and playlist results from `!playlist`. A picked track is queued, or placed next if the search began with `!next`; a picked artist or playlist queues its full discography or playlist. Results are specific to the room, and a new search there replaces the previous results.
 
 The bot requests the original Subsonic stream (`format=raw`), then converts it to 48 kHz stereo PCM for LiveKit. The maximum Opus bitrate defaults to 128 kbps and can be configured from 6 to 510 kbps with `AUDIO_MAX_BITRATE_KBPS`. WebRTC may adapt bitrate to network conditions, and Opus is lossy, so this is not bit-perfect FLAC playback. Call membership is renewed every 30 minutes while playback is active.
