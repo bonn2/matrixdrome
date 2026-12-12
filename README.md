@@ -19,7 +19,19 @@ The initial command contract is:
 | `!playlists` | List Subsonic playlists |
 | `!playlist <name>` | Queue an exact playlist, or show similar playlists |
 
-`!play` and `!next` queue a unique exact track match immediately, whether you enter artist or track title first. Otherwise, they show up to 10 similar tracks; use `!pick <number>` to choose one. `!next` puts the selected track at the front of the queue. `!disco` queues the full discography when the artist name matches exactly; otherwise it lists up to 10 similar artists for you to pick from. `!playlist` queues a playlist with an exact name match; otherwise it lists similar playlists. Picking an artist queues that artist's full discography, and picking a playlist queues that full playlist. A new search replaces the previous results for that room.
+`!play` and `!next` queue a unique exact track match immediately, whether you enter artist or track title first. Otherwise, they show up to 10 similar tracks. `!next` puts a selected track at the front of the queue. `!disco` queues an exact artist's discography or lists similar artists, and `!playlist` queues an exact playlist or lists similar playlists. Picking an artist queues that artist's full discography; picking a playlist queues the full playlist.
+
+### Choosing a result with `!pick`
+
+When Matrixdrome shows numbered search results, reply with `!pick` followed by the number you want:
+
+```text
+!play beatles all my roving
+# After the bot lists numbered tracks:
+!pick 2
+```
+
+Use the number shown beside the result. This works for track results from `!play` and `!next`, artist results from `!disco`, and playlist results from `!playlist`. A picked track is queued, or placed next if the search began with `!next`; a picked artist or playlist queues its full discography or playlist. Results are specific to the room, and a new search there replaces the previous results.
 
 The bot requests the original Subsonic stream (`format=raw`), then converts it to 48 kHz stereo PCM for LiveKit. The maximum Opus bitrate defaults to 128 kbps and can be configured from 6 to 510 kbps with `AUDIO_MAX_BITRATE_KBPS`. WebRTC may adapt bitrate to network conditions, and Opus is lossy, so this is not bit-perfect FLAC playback. Call membership is renewed every 30 minutes while playback is active.
 
@@ -89,9 +101,30 @@ docker compose logs -f matrixdrome
 
 To update to the latest image, run `docker compose pull` and `docker compose up -d`. Stop the bot with `docker compose down`. If you store `.env` somewhere else, change the host-side path in the volume mapping to point to it.
 
+## Run natively with Rust (without Docker)
+
+Install Rust with `rustup`; this repository pins Rust 1.100.1 in `rust-toolchain.toml`. Install FFmpeg and make it available on `PATH`, or set `FFMPEG_PATH` in `.env` to its executable path.
+
+From the repository root, create the local configuration file from the example and edit it with your Matrix and Subsonic settings:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+On Linux or macOS, use `cp .env.example .env` instead. Keep `.env` private and do not commit it.
+
+Build and run from the repository root:
+
+```sh
+cargo build --release
+cargo run --release
+```
+
+`cargo run --release` builds if needed and starts the bot. It loads `.env` from the current directory. Press `Ctrl+C` to stop it.
+
 ## Development
 
-Rust 2024 edition is required. Run the tests with:
+The project uses the Rust 2024 edition. Run the tests with:
 
 ```sh
 cargo test
