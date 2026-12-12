@@ -18,13 +18,71 @@ The initial command contract is:
 | `!playlists` | List Subsonic playlists |
 | `!playlist <name>` | Queue a playlist |
 
-The bot connects to Matrix, listens for prefixed room messages, resolves songs and playlists from a Subsonic-compatible server, and maintains an in-memory queue per room. It requests the original Subsonic stream (`format=raw`), then converts it to 48 kHz stereo PCM for LiveKit. The maximum Opus bitrate defaults to 128 kbps and can be configured from 6 to 510 kbps. WebRTC may adapt bitrate to network conditions, and Opus is lossy, so this is not bit-perfect FLAC playback. Call membership is renewed every 30 minutes while playback is active. `!stop` stops playback, clears the queue, and leaves the voice call. Queue state is not persisted across restarts. Encrypted call media is not supported.
+The bot requests the original Subsonic stream (`format=raw`), then converts it to 48 kHz stereo PCM for LiveKit. The maximum Opus bitrate defaults to 128 kbps and can be configured from 6 to 510 kbps with `AUDIO_MAX_BITRATE_KBPS`. WebRTC may adapt bitrate to network conditions, and Opus is lossy, so this is not bit-perfect FLAC playback. Call membership is renewed every 30 minutes while playback is active.
 
-The homeserver must expose a LiveKit focus. The bot account must be joined to the room and have permission to send `org.matrix.msc3401.call.member` state events (often power level 50 in existing rooms). Make sure the configured FFmpeg binary exists in the bot runtime and that outbound Matrix/LiveKit connectivity, including UDP media traffic, is available.
+## Requirements and limitations
 
-## Configuration
+- Create a dedicated Matrix user for the bot on your homeserver and obtain an access token for that account through a Matrix client or your homeserver's login flow. If registration is disabled, ask your homeserver administrator to create the account. Put its full user ID and token in `.env`.
+- Invite the bot account to each room where it should play. Rooms must not be encrypted; encrypted rooms and encrypted messages are unsupported.
+- The homeserver must expose a LiveKit focus. Set the bot's room power level to moderator (commonly level 50) so it can send `org.matrix.msc3401.call.member` state events in each room.
+- Playback and queues are per room: one track plays at a time in each room, and different rooms can play concurrently. Actual capacity depends on the resources available to the container. Queues are in memory and are lost when the bot restarts.
+- `!stop` stops playback, clears that room's queue, and leaves its voice call.
 
-Populate the required settings in your local `.env` file. The bot reads `MATRIX_HOMESERVER`, `MATRIX_USER_ID`, `MATRIX_ACCESS_TOKEN`, `SUBSONIC_SERVER`, `SUBSONIC_USER`, and `SUBSONIC_PASSWORD`. `MATRIX_ROOM_ID`, `MATRIX_DEVICE_ID`, `MATRIXRTC_SERVICE_URL`, `BOT_PREFIX`, `FFMPEG_PATH`, and `AUDIO_MAX_BITRATE_KBPS` are optional. The audio bitrate defaults to 128 kbps; set `AUDIO_MAX_BITRATE_KBPS` to an integer from 6 to 510 to change its ceiling. `MATRIXRTC_SERVICE_URL` overrides homeserver transport discovery; `FFMPEG_PATH` defaults to `ffmpeg`.
+## Run the published container
+
+Install Docker Engine and the Compose plugin in your LXC or Linux host. Create a directory for the bot, then save the following as `compose.yaml` in that directory:
+
+```sh
+mkdir matrixdrome
+cd matrixdrome
+```
+
+```yaml
+services:
+  matrixdrome:
+    image: ghcr.io/lemonjoey/matrixdrome:latest
+    container_name: matrixdrome
+    volumes:
+      - ./.env:/home/matrixdrome/.env:ro
+    restart: unless-stopped
+```
+
+Create `.env` in the same directory by copying this template and replacing the example values with your own:
+
+```dotenv
+# Matrix bot account
+MATRIX_HOMESERVER=https://your-matrix-homeserver
+MATRIX_USER_ID=@matrixdrome:your-server-name
+MATRIX_ACCESS_TOKEN=replace-with-the-bot-account-access-token
+MATRIX_DEVICE_ID=
+
+# Optional room ID to restrict the bot to one room. Leave empty for joined rooms.
+MATRIX_ROOM_ID=
+
+# Subsonic-compatible music server (Navidrome, Gonic, Airsonic, etc.)
+SUBSONIC_SERVER=https://your-subsonic-server
+SUBSONIC_USER=your-subsonic-username
+SUBSONIC_PASSWORD=your-subsonic-password
+# "token" is recommended; alternatively use "plaintext".
+SUBSONIC_AUTH_MODE=token
+
+# Optional behavior
+BOT_PREFIX=!
+MATRIXRTC_SERVICE_URL=
+FFMPEG_PATH=ffmpeg
+# Opus audio bitrate ceiling in kbps (6-510); defaults to 128 for stereo music.
+AUDIO_MAX_BITRATE_KBPS=128
+```
+
+Start it and view its logs:
+
+```sh
+docker compose pull
+docker compose up -d
+docker compose logs -f matrixdrome
+```
+
+To update to the latest image, run `docker compose pull` and `docker compose up -d`. Stop the bot with `docker compose down`. If you store `.env` somewhere else, change the host-side path in the volume mapping to point to it.
 
 ## Development
 
@@ -34,25 +92,43 @@ Rust 2024 edition is required. Run the tests with:
 cargo test
 ```
 
-## Docker deployment
+## Configuration reference
 
-Docker Compose keeps the bot isolated from other services. Releases are built and published to GitHub Container Registry (GHCR) when a `v*` version tag is pushed. Each release is published with its version number and the rolling `latest` tag; Compose uses a pinned version tag. Install Docker Engine and the Compose plugin in the Proxmox LXC, then copy `.env.example` to `.env` and fill in the values yourself.
+The required settings are `MATRIX_HOMESERVER`, `MATRIX_USER_ID`, `MATRIX_ACCESS_TOKEN`, `SUBSONIC_SERVER`, `SUBSONIC_USER`, and `SUBSONIC_PASSWORD`. Optional settings are `MATRIX_ROOM_ID` (restricts the bot to one room), `MATRIX_DEVICE_ID`, `MATRIXRTC_SERVICE_URL`, `BOT_PREFIX`, `FFMPEG_PATH`, `SUBSONIC_AUTH_MODE`, and `AUDIO_MAX_BITRATE_KBPS`. The audio bitrate defaults to 128 kbps; set `AUDIO_MAX_BITRATE_KBPS` to an integer from 6 to 510 to change its ceiling. `MATRIXRTC_SERVICE_URL` overrides homeserver transport discovery; `FFMPEG_PATH` defaults to `ffmpeg`. `SUBSONIC_AUTH_MODE` supports `token` (recommended) or `plaintext`.
 
-The GHCR package must be public for anonymous pulls. If it is private, authenticate on the LXC with a GitHub token that has `read:packages`:
+## Build the container from source
 
-```sh
-docker login ghcr.io -u <github-username>
-```
-
-From the repository directory, pull and start the released image:
+Clone the repository on a machine with Docker Engine and Compose installed. The `.env` file belongs in the repository root, alongside `compose.yaml`:
 
 ```sh
-docker compose pull
-docker compose up -d
-docker compose logs -f matrixdrome
+git clone https://github.com/lemonjoey/matrixdrome.git
+cd matrixdrome
+cp .env.example .env
 ```
 
-To update to a newly published version, update the image tag in `compose.yaml`, then run `docker compose pull` and `docker compose up -d`. Stop it with `docker compose down`. The container runs as a non-root user, has a read-only root filesystem, drops Linux capabilities, and has memory/CPU limits. Queue state is in memory and will be lost when the container restarts. Allow outbound GitHub Container Registry, Matrix HTTPS, and LiveKit signaling/media traffic from the LXC.
+Edit `.env` with your own Matrix and Subsonic settings. Save the following as `compose.build.yaml` in the repository root; it overrides the published image with a local build:
 
-For local development, build the image directly with `docker build -t matrixdrome:local .`; `.dockerignore` keeps `.env` and other environment files out of the build context.
+```yaml
+services:
+  matrixdrome:
+    build:
+      context: .
+    image: matrixdrome:local
+    pull_policy: build
+```
+
+Build and run the local image with both Compose files:
+
+```sh
+docker compose -f compose.yaml -f compose.build.yaml up -d --build
+docker compose -f compose.yaml -f compose.build.yaml logs -f matrixdrome
+```
+
+Stop it with:
+
+```sh
+docker compose -f compose.yaml -f compose.build.yaml down
+```
+
+The Docker build excludes `.env` from the build context; Compose passes it to the container at runtime.
 
