@@ -54,6 +54,8 @@ Create `.env` in the same directory by copying this template and replacing the e
 MATRIX_HOMESERVER=https://your-matrix-homeserver
 MATRIX_USER_ID=@matrixdrome:your-server-name
 MATRIX_ACCESS_TOKEN=replace-with-the-bot-account-access-token
+# Optional: leave blank to use the device ID returned by Matrix for this token.
+# Set explicitly if the homeserver does not return one.
 MATRIX_DEVICE_ID=
 
 # Optional room ID to restrict the bot to one room. Leave empty for joined rooms.
@@ -68,8 +70,6 @@ SUBSONIC_AUTH_MODE=token
 
 # Optional behavior
 BOT_PREFIX=!
-MATRIXRTC_SERVICE_URL=
-FFMPEG_PATH=ffmpeg
 # Opus audio bitrate ceiling in kbps (6-510); defaults to 128 for stereo music.
 AUDIO_MAX_BITRATE_KBPS=128
 ```
