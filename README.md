@@ -1,6 +1,6 @@
 # Matrixdrome
 
-Matrixdrome is a Rust Matrix music bot inspired by [Discodrome](https://github.com/7eventy7/discodrome): it will control Subsonic-compatible music in Matrix rooms and publish audio to Element Call through MatrixRTC/LiveKit.
+Matrixdrome is a Rust Matrix music bot that controls Subsonic-compatible music in Matrix rooms and publishes audio to Element Call through MatrixRTC/LiveKit.
 
 The initial command contract is:
 
@@ -36,22 +36,12 @@ cargo test
 
 ## Docker deployment
 
-Docker Compose keeps the bot isolated from other services. Each Forgejo container release is published with both a versioned tag and a rolling `latest` tag. The production Compose file uses the versioned tag for predictable updates. Install Docker Engine and the Compose plugin in the Proxmox LXC, then copy `.env.example` to `.env` and fill in the values yourself.
+Docker Compose keeps the bot isolated from other services. Releases are built and published to GitHub Container Registry (GHCR) when a `v*` version tag is pushed. Each release is published with its version number and the rolling `latest` tag; Compose uses a pinned version tag. Install Docker Engine and the Compose plugin in the Proxmox LXC, then copy `.env.example` to `.env` and fill in the values yourself.
 
-The current Forgejo registry endpoint is HTTP at `192.168.1.101:3000`. Docker requires explicitly allowing this insecure registry on each Docker host. On the Proxmox LXC, add the following property to `/etc/docker/daemon.json`, preserving any existing settings:
-
-```json
-{
-  "insecure-registries": ["192.168.1.101:3000"]
-}
-```
-
-Restart Docker after changing its daemon configuration. This can briefly interrupt the other containers on that Docker host. In Docker Desktop, add the same `insecure-registries` entry under **Settings > Docker Engine**, preserving existing JSON settings, and apply the change. HTTP does not encrypt registry traffic; use this only on a trusted network.
-
-Authenticate to Forgejo's registry on the LXC (and on Docker Desktop if building or publishing there):
+The GHCR package must be public for anonymous pulls. If it is private, authenticate on the LXC with a GitHub token that has `read:packages`:
 
 ```sh
-docker login 192.168.1.101:3000
+docker login ghcr.io -u <github-username>
 ```
 
 From the repository directory, pull and start the released image:
@@ -62,7 +52,7 @@ docker compose up -d
 docker compose logs -f matrixdrome
 ```
 
-To update to a newly published version, update the image tag in `compose.yaml`, then run `docker compose pull` and `docker compose up -d`. To follow the rolling release instead, change the image tag to `latest`. Stop it with `docker compose down`. The container runs as a non-root user, has a read-only root filesystem, drops Linux capabilities, and has memory/CPU limits. Queue state is in memory and will be lost when the container restarts. Allow outbound Matrix HTTPS and LiveKit signaling/media traffic from the LXC.
+To update to a newly published version, update the image tag in `compose.yaml`, then run `docker compose pull` and `docker compose up -d`. Stop it with `docker compose down`. The container runs as a non-root user, has a read-only root filesystem, drops Linux capabilities, and has memory/CPU limits. Queue state is in memory and will be lost when the container restarts. Allow outbound GitHub Container Registry, Matrix HTTPS, and LiveKit signaling/media traffic from the LXC.
 
 For local development, build the image directly with `docker build -t matrixdrome:local .`; `.dockerignore` keeps `.env` and other environment files out of the build context.
 
