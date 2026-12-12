@@ -31,6 +31,7 @@ struct Config {
     device_id: Option<String>,
     rtc_service_url: Option<String>,
     ffmpeg_path: String,
+    audio_max_bitrate_kbps: u64,
 }
 
 impl Config {
@@ -61,6 +62,9 @@ impl Config {
             device_id: optional_env("MATRIX_DEVICE_ID"),
             rtc_service_url: optional_env("MATRIXRTC_SERVICE_URL"),
             ffmpeg_path: env::var("FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".to_owned()),
+            audio_max_bitrate_kbps: parse_audio_max_bitrate_kbps(
+                optional_env("AUDIO_MAX_BITRATE_KBPS").as_deref(),
+            )?,
         })
     }
 }
@@ -75,6 +79,19 @@ fn required_env(name: &str) -> Result<String> {
         bail!("required setting {name} must not be empty");
     }
     Ok(value)
+}
+
+fn parse_audio_max_bitrate_kbps(value: Option<&str>) -> Result<u64> {
+    let Some(value) = value else {
+        return Ok(128);
+    };
+    let bitrate = value
+        .parse::<u64>()
+        .context("AUDIO_MAX_BITRATE_KBPS must be an integer")?;
+    if !(6..=510).contains(&bitrate) {
+        bail!("AUDIO_MAX_BITRATE_KBPS must be between 6 and 510");
+    }
+    Ok(bitrate)
 }
 
 #[derive(Clone)]
@@ -99,6 +116,7 @@ struct PlaybackConfig {
     device_id: Option<String>,
     rtc_service_url: Option<String>,
     ffmpeg_path: String,
+    audio_max_bitrate_kbps: u64,
 }
 
 impl MatrixClient {
@@ -256,6 +274,7 @@ async fn run() -> Result<()> {
         device_id: config.device_id.clone(),
         rtc_service_url: config.rtc_service_url.clone(),
         ffmpeg_path: config.ffmpeg_path.clone(),
+        audio_max_bitrate_kbps: config.audio_max_bitrate_kbps,
     };
     let client = MatrixClient::new(config)?;
     let subsonic = SubsonicClient::from_env()?;
@@ -552,7 +571,13 @@ async fn run_playback_session(
         playback.rtc_service_url.as_deref(),
     )
     .await?;
-    let audio = match LiveKitAudioPublisher::connect(&rtc.livekit_url, &rtc.livekit_jwt).await {
+    let audio = match LiveKitAudioPublisher::connect(
+        &rtc.livekit_url,
+        &rtc.livekit_jwt,
+        playback.audio_max_bitrate_kbps * 1_000,
+    )
+    .await
+    {
         Ok(audio) => audio,
         Err(error) => {
             if let Err(leave_error) = rtc.leave().await {
@@ -712,5 +737,28 @@ async fn main() {
     if let Err(error) = run().await {
         eprintln!("matrixdrome stopped: {error:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_audio_max_bitrate_kbps;
+
+    #[test]
+    fn audio_bitrate_defaults_to_normal_stereo_rate() {
+        assert_eq!(parse_audio_max_bitrate_kbps(None).unwrap(), 128);
+    }
+
+    #[test]
+    fn accepts_configured_audio_bitrate_within_supported_range() {
+        assert_eq!(parse_audio_max_bitrate_kbps(Some("256")).unwrap(), 256);
+        assert_eq!(parse_audio_max_bitrate_kbps(Some("510")).unwrap(), 510);
+    }
+
+    #[test]
+    fn rejects_invalid_audio_bitrate_values() {
+        assert!(parse_audio_max_bitrate_kbps(Some("high")).is_err());
+        assert!(parse_audio_max_bitrate_kbps(Some("511")).is_err());
+        assert!(parse_audio_max_bitrate_kbps(Some("5")).is_err());
     }
 }

@@ -18,13 +18,13 @@ The initial command contract is:
 | `!playlists` | List Subsonic playlists |
 | `!playlist <name>` | Queue a playlist |
 
-The bot connects to Matrix, listens for prefixed room messages, resolves songs and playlists from a Subsonic-compatible server, and maintains an in-memory queue per room. It requests the original Subsonic stream (`format=raw`), then converts it to 48 kHz stereo PCM for LiveKit and requests a 510 kbps maximum Opus bitrate. WebRTC may adapt bitrate to network conditions, and Opus is lossy, so this is not bit-perfect FLAC playback. Call membership is renewed every 30 minutes while playback is active. `!stop` stops playback, clears the queue, and leaves the voice call. Queue state is not persisted across restarts. Encrypted call media is not supported.
+The bot connects to Matrix, listens for prefixed room messages, resolves songs and playlists from a Subsonic-compatible server, and maintains an in-memory queue per room. It requests the original Subsonic stream (`format=raw`), then converts it to 48 kHz stereo PCM for LiveKit. The maximum Opus bitrate defaults to 128 kbps and can be configured from 6 to 510 kbps. WebRTC may adapt bitrate to network conditions, and Opus is lossy, so this is not bit-perfect FLAC playback. Call membership is renewed every 30 minutes while playback is active. `!stop` stops playback, clears the queue, and leaves the voice call. Queue state is not persisted across restarts. Encrypted call media is not supported.
 
 The homeserver must expose a LiveKit focus. The bot account must be joined to the room and have permission to send `org.matrix.msc3401.call.member` state events (often power level 50 in existing rooms). Make sure the configured FFmpeg binary exists in the bot runtime and that outbound Matrix/LiveKit connectivity, including UDP media traffic, is available.
 
 ## Configuration
 
-Populate the required settings in your local `.env` file. The bot reads `MATRIX_HOMESERVER`, `MATRIX_USER_ID`, `MATRIX_ACCESS_TOKEN`, `SUBSONIC_SERVER`, `SUBSONIC_USER`, and `SUBSONIC_PASSWORD`. `MATRIX_ROOM_ID`, `MATRIX_DEVICE_ID`, `MATRIXRTC_SERVICE_URL`, `BOT_PREFIX`, and `FFMPEG_PATH` are optional. `MATRIXRTC_SERVICE_URL` overrides homeserver transport discovery; `FFMPEG_PATH` defaults to `ffmpeg`.
+Populate the required settings in your local `.env` file. The bot reads `MATRIX_HOMESERVER`, `MATRIX_USER_ID`, `MATRIX_ACCESS_TOKEN`, `SUBSONIC_SERVER`, `SUBSONIC_USER`, and `SUBSONIC_PASSWORD`. `MATRIX_ROOM_ID`, `MATRIX_DEVICE_ID`, `MATRIXRTC_SERVICE_URL`, `BOT_PREFIX`, `FFMPEG_PATH`, and `AUDIO_MAX_BITRATE_KBPS` are optional. The audio bitrate defaults to 128 kbps; set `AUDIO_MAX_BITRATE_KBPS` to an integer from 6 to 510 to change its ceiling. `MATRIXRTC_SERVICE_URL` overrides homeserver transport discovery; `FFMPEG_PATH` defaults to `ffmpeg`.
 
 ## Development
 

@@ -22,7 +22,6 @@ const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: u32 = 2;
 const SAMPLES_PER_FRAME: usize = 960;
 const BYTES_PER_FRAME: usize = SAMPLES_PER_FRAME * CHANNELS as usize * std::mem::size_of::<i16>();
-const MAX_AUDIO_BITRATE: u64 = 510_000;
 
 pub struct LiveKitAudioPublisher {
     room: Room,
@@ -30,7 +29,7 @@ pub struct LiveKitAudioPublisher {
 }
 
 impl LiveKitAudioPublisher {
-    pub async fn connect(url: &str, jwt: &str) -> Result<Self> {
+    pub async fn connect(url: &str, jwt: &str, max_bitrate_bps: u64) -> Result<Self> {
         let (room, events) = Room::connect(url, jwt, RoomOptions::default())
             .await
             .context("failed to connect to the MatrixRTC LiveKit room")?;
@@ -47,7 +46,7 @@ impl LiveKitAudioPublisher {
                 TrackPublishOptions {
                     source: TrackSource::Microphone,
                     audio_encoding: Some(AudioEncoding {
-                        max_bitrate: MAX_AUDIO_BITRATE,
+                        max_bitrate: max_bitrate_bps,
                     }),
                     ..Default::default()
                 },
