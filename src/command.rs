@@ -8,6 +8,7 @@ pub enum Command {
     Shuffle,
     Skip,
     Stop,
+    Disconnect,
     ToggleAutoplay,
     Playlists,
     Playlist(String),
@@ -24,6 +25,9 @@ pub enum ParseError {
 impl Command {
     pub fn parse(message: &str, prefix: &str) -> Result<Option<Self>, ParseError> {
         let message = message.trim();
+        if message.eq_ignore_ascii_case("/disconnect") {
+            return Ok(Some(Self::Disconnect));
+        }
         let Some(command_text) = message.strip_prefix(prefix) else {
             return Ok(None);
         };
@@ -59,6 +63,7 @@ impl Command {
             "shuffle" => Ok(Some(Self::Shuffle)),
             "skip" | "s" => Ok(Some(Self::Skip)),
             "stop" => Ok(Some(Self::Stop)),
+            "disconnect" => Ok(Some(Self::Disconnect)),
             "autoplay" => Ok(Some(Self::ToggleAutoplay)),
             "playlists" => Ok(Some(Self::Playlists)),
             "playlist" => required_argument("playlist", argument)
@@ -106,6 +111,18 @@ mod tests {
         assert_eq!(
             Command::parse("!play", "!"),
             Err(ParseError::MissingArgument("play"))
+        );
+    }
+
+    #[test]
+    fn accepts_disconnect_with_slash_or_configured_prefix() {
+        assert_eq!(
+            Command::parse("/disconnect", "!").unwrap(),
+            Some(Command::Disconnect)
+        );
+        assert_eq!(
+            Command::parse("!disconnect", "!").unwrap(),
+            Some(Command::Disconnect)
         );
     }
 }

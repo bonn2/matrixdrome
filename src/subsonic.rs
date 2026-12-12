@@ -28,6 +28,7 @@ enum AuthMode {
     Plaintext,
 }
 
+#[derive(Clone)]
 pub struct SubsonicClient {
     http: Client,
     server: Url,
@@ -118,7 +119,7 @@ impl SubsonicClient {
         let envelope: Value = response
             .json()
             .await
-            .context("Subsonic returned invalid JSON")?;
+            .map_err(|_| anyhow::anyhow!("Subsonic returned invalid JSON"))?;
         let response = envelope
             .get("subsonic-response")
             .ok_or_else(|| anyhow::anyhow!("Subsonic response is missing its envelope"))?;
@@ -152,6 +153,28 @@ impl SubsonicClient {
         first_or_many(songs)
             .and_then(parse_track)
             .ok_or_else(|| anyhow::anyhow!("No songs matched '{query}'"))
+    }
+
+    pub async fn random_track(&self) -> Result<Track> {
+        let response = self.call("getRandomSongs", &[("size", "1")]).await?;
+        let songs = response
+            .get("randomSongs")
+            .and_then(|result| result.get("song"))
+            .context("Subsonic returned no random song")?;
+        first_or_many(songs)
+            .and_then(parse_track)
+            .context("Subsonic returned an invalid random song")
+    }
+
+    pub async fn stream(&self, track: &Track) -> Result<reqwest::Response> {
+        let endpoint = self.endpoint("stream", &[("id", &track.id)])?;
+        let response = self.http.get(endpoint).send().await.map_err(|_| {
+            anyhow::anyhow!("Subsonic audio request failed before receiving a response")
+        })?;
+        if !response.status().is_success() {
+            bail!("Subsonic audio request returned HTTP {}", response.status());
+        }
+        Ok(response)
     }
 
     pub async fn playlists(&self) -> Result<Vec<Playlist>> {

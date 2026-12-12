@@ -1,0 +1,18 @@
+services:
+  matrixdrome:
+    build:
+      context: .
+    container_name: matrixdrome
+    env_file:
+      - .env
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: 1.0
+    mem_limit: 768m

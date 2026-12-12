@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     env,
     path::Path,
+    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -11,8 +12,12 @@ use rand::seq::SliceRandom;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
+use matrixdrome::audio::LiveKitAudioPublisher;
 use matrixdrome::command::{Command, ParseError};
+use matrixdrome::rtc::MatrixRtcSession;
 use matrixdrome::subsonic::{SubsonicClient, Track};
 
 static TRANSACTION_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -23,6 +28,9 @@ struct Config {
     access_token: String,
     room_id: Option<String>,
     prefix: String,
+    device_id: Option<String>,
+    rtc_service_url: Option<String>,
+    ffmpeg_path: String,
 }
 
 impl Config {
@@ -50,8 +58,15 @@ impl Config {
                 .ok()
                 .filter(|room_id| !room_id.trim().is_empty()),
             prefix,
+            device_id: optional_env("MATRIX_DEVICE_ID"),
+            rtc_service_url: optional_env("MATRIXRTC_SERVICE_URL"),
+            ffmpeg_path: env::var("FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".to_owned()),
         })
     }
+}
+
+fn optional_env(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.trim().is_empty())
 }
 
 fn required_env(name: &str) -> Result<String> {
@@ -62,6 +77,7 @@ fn required_env(name: &str) -> Result<String> {
     Ok(value)
 }
 
+#[derive(Clone)]
 struct MatrixClient {
     http: Client,
     homeserver: Url,
@@ -73,6 +89,17 @@ struct MatrixClient {
 struct PlayerState {
     queue: VecDeque<Track>,
     autoplay: bool,
+    disconnect_requested: bool,
+    worker_running: bool,
+    current: Option<String>,
+    cancellation: Option<CancellationToken>,
+}
+
+#[derive(Clone)]
+struct PlaybackConfig {
+    device_id: Option<String>,
+    rtc_service_url: Option<String>,
+    ffmpeg_path: String,
 }
 
 impl MatrixClient {
@@ -222,9 +249,14 @@ async fn run() -> Result<()> {
     let config = Config::load()?;
     let room_filter = config.room_id.clone();
     let prefix = config.prefix.clone();
+    let playback_config = PlaybackConfig {
+        device_id: config.device_id.clone(),
+        rtc_service_url: config.rtc_service_url.clone(),
+        ffmpeg_path: config.ffmpeg_path.clone(),
+    };
     let client = MatrixClient::new(config)?;
     let subsonic = SubsonicClient::from_env()?;
-    let mut players = HashMap::<String, PlayerState>::new();
+    let mut players = HashMap::<String, Arc<Mutex<PlayerState>>>::new();
 
     let identity = client.whoami().await?;
     if identity.user_id != client.user_id {
@@ -250,7 +282,10 @@ async fn run() -> Result<()> {
             {
                 continue;
             }
-            let player = players.entry(room_id.clone()).or_default();
+            let player = players
+                .entry(room_id.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(PlayerState::default())))
+                .clone();
 
             for event in room.timeline.events {
                 if event.event_type != "m.room.message" || event.sender == client.user_id {
@@ -262,7 +297,17 @@ async fn run() -> Result<()> {
                 };
                 let result = match Command::parse(body, &prefix) {
                     Ok(Some(command)) => {
-                        match handle_command(&command, &subsonic, player, &prefix).await {
+                        match handle_command(
+                            &command,
+                            &subsonic,
+                            player.clone(),
+                            &prefix,
+                            &room_id,
+                            &client,
+                            &playback_config,
+                        )
+                        .await
+                        {
                             Ok(response) => response,
                             Err(error) => {
                                 eprintln!("command failed: {error:#}");
@@ -288,77 +333,116 @@ async fn run() -> Result<()> {
 async fn handle_command(
     command: &Command,
     subsonic: &SubsonicClient,
-    player: &mut PlayerState,
+    player: Arc<Mutex<PlayerState>>,
     prefix: &str,
+    room_id: &str,
+    matrix: &MatrixClient,
+    playback: &PlaybackConfig,
 ) -> Result<String> {
     let response = match command {
         Command::Play(query) => {
             let track = subsonic.search_track(query).await?;
             let title = display_track(&track);
-            player.queue.push_back(track);
-            format!("Queued {title}. Live call playback is not connected yet.")
+            let mut state = player.lock().await;
+            state.disconnect_requested = false;
+            state.queue.push_back(track);
+            format!("Queued {title}.")
         }
         Command::Next(query) => {
             let track = subsonic.search_track(query).await?;
             let title = display_track(&track);
-            player.queue.push_front(track);
+            let mut state = player.lock().await;
+            state.disconnect_requested = false;
+            state.queue.push_front(track);
             format!("Added {title} to the front of the queue.")
         }
         Command::Disco(artist) => {
             let tracks = subsonic.discography(artist).await?;
             let count = tracks.len();
-            player.queue.extend(tracks);
+            let mut state = player.lock().await;
+            state.disconnect_requested = false;
+            state.queue.extend(tracks);
             format!("Queued {count} tracks from {artist}.")
         }
         Command::Queue => {
-            if player.queue.is_empty() {
+            let state = player.lock().await;
+            if state.queue.is_empty() && state.current.is_none() {
                 "The queue is empty.".to_owned()
             } else {
-                let tracks = player
-                    .queue
-                    .iter()
-                    .take(10)
-                    .enumerate()
-                    .map(|(index, track)| format!("{}. {}", index + 1, display_track(track)))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let remaining = player.queue.len().saturating_sub(10);
+                let mut lines = Vec::new();
+                if let Some(current) = &state.current {
+                    lines.push(format!("Now playing: {current}"));
+                }
+                lines.extend(
+                    state
+                        .queue
+                        .iter()
+                        .take(10)
+                        .enumerate()
+                        .map(|(index, track)| format!("{}. {}", index + 1, display_track(track))),
+                );
+                let remaining = state.queue.len().saturating_sub(10);
+                let tracks = lines.join("\n");
                 if remaining > 0 {
                     format!(
                         "Queue ({} tracks):\n{tracks}\n…and {remaining} more.",
-                        player.queue.len()
+                        state.queue.len()
                     )
                 } else {
-                    format!("Queue ({} tracks):\n{tracks}", player.queue.len())
+                    format!("Queue ({} tracks):\n{tracks}", state.queue.len())
                 }
             }
         }
         Command::Clear => {
-            let cleared = player.queue.len();
-            player.queue.clear();
+            let mut state = player.lock().await;
+            let cleared = state.queue.len();
+            state.queue.clear();
             format!("Cleared {cleared} queued tracks.")
         }
         Command::Shuffle => {
-            player.queue.make_contiguous().shuffle(&mut rand::rng());
-            format!("Shuffled {} queued tracks.", player.queue.len())
+            let mut state = player.lock().await;
+            state.queue.make_contiguous().shuffle(&mut rand::rng());
+            format!("Shuffled {} queued tracks.", state.queue.len())
         }
-        Command::Skip => match player.queue.pop_front() {
-            Some(track) => format!(
-                "Removed {} from the queue. Live call playback is not connected yet.",
-                display_track(&track)
-            ),
-            None => "The queue is empty.".to_owned(),
-        },
+        Command::Skip => {
+            let mut state = player.lock().await;
+            if let Some(current) = &state.current {
+                if let Some(cancellation) = &state.cancellation {
+                    cancellation.cancel();
+                }
+                format!("Skipped {current}.")
+            } else {
+                match state.queue.pop_front() {
+                    Some(track) => format!("Removed {} from the queue.", display_track(&track)),
+                    None => "The queue is empty.".to_owned(),
+                }
+            }
+        }
         Command::Stop => {
-            let stopped = player.queue.len();
-            player.queue.clear();
-            format!("Stopped and cleared {stopped} queued tracks.")
+            let mut state = player.lock().await;
+            let stopped = state.queue.len();
+            state.queue.clear();
+            state.autoplay = false;
+            if let Some(cancellation) = &state.cancellation {
+                cancellation.cancel();
+            }
+            format!("Stopped playback and cleared {stopped} queued tracks.")
+        }
+        Command::Disconnect => {
+            let mut state = player.lock().await;
+            state.disconnect_requested = true;
+            if let Some(cancellation) = &state.cancellation {
+                cancellation.cancel();
+            }
+            "Disconnected from voice and paused playback; queued tracks are preserved.".to_owned()
         }
         Command::ToggleAutoplay => {
-            player.autoplay = !player.autoplay;
+            let mut state = player.lock().await;
+            state.autoplay = !state.autoplay;
+            state.disconnect_requested = false;
             format!(
-                "Autoplay {}. Automatic track playback is not connected yet.",
-                if player.autoplay {
+                "Autoplay {}.",
+                if state.autoplay {
                     "enabled"
                 } else {
                     "disabled"
@@ -381,16 +465,265 @@ async fn handle_command(
         Command::Playlist(name) => {
             let tracks = subsonic.playlist_tracks(name).await?;
             let count = tracks.len();
-            player.queue.extend(tracks);
+            let mut state = player.lock().await;
+            state.disconnect_requested = false;
+            state.queue.extend(tracks);
             format!("Queued {count} tracks from playlist {name}.")
         }
         Command::Help => {
             format!(
-                "Commands: {prefix}play <search>, {prefix}next <search>, {prefix}disco <artist>, {prefix}queue, {prefix}clear, {prefix}shuffle, {prefix}skip, {prefix}stop, {prefix}autoplay, {prefix}playlists, {prefix}playlist <name>."
+                "Commands: {prefix}play <search>, {prefix}next <search>, {prefix}disco <artist>, {prefix}queue, {prefix}clear, {prefix}shuffle, {prefix}skip, {prefix}stop, /disconnect ({prefix}disconnect), {prefix}autoplay, {prefix}playlists, {prefix}playlist <name>."
             )
         }
     };
+
+    if matches!(
+        command,
+        Command::Play(_)
+            | Command::Next(_)
+            | Command::Disco(_)
+            | Command::Playlist(_)
+            | Command::ToggleAutoplay
+    ) {
+        start_player_if_needed(
+            room_id.to_owned(),
+            player,
+            matrix.clone(),
+            subsonic.clone(),
+            playback.clone(),
+        )
+        .await;
+    }
+
     Ok(response)
+}
+
+async fn start_player_if_needed(
+    room_id: String,
+    player: Arc<Mutex<PlayerState>>,
+    matrix: MatrixClient,
+    subsonic: SubsonicClient,
+    playback: PlaybackConfig,
+) {
+    let should_start = {
+        let mut state = player.lock().await;
+        if state.worker_running
+            || state.disconnect_requested
+            || (state.queue.is_empty() && !state.autoplay)
+        {
+            false
+        } else {
+            state.worker_running = true;
+            true
+        }
+    };
+    if !should_start {
+        return;
+    }
+
+    tokio::spawn(async move {
+        loop {
+            let result =
+                run_playback_session(&room_id, &player, &matrix, &subsonic, &playback).await;
+            if let Err(error) = result {
+                eprintln!("playback failed in {room_id}: {error:#}");
+                let mut state = player.lock().await;
+                state.worker_running = false;
+                state.current = None;
+                state.cancellation = None;
+                drop(state);
+                if let Err(send_error) = matrix
+                    .send_message(&room_id, &format!("Playback failed: {error}"))
+                    .await
+                {
+                    eprintln!("failed to report playback error in {room_id}: {send_error:#}");
+                }
+                break;
+            }
+
+            let mut state = player.lock().await;
+            if state.disconnect_requested {
+                state.worker_running = false;
+                state.current = None;
+                state.cancellation = None;
+                break;
+            }
+            if state.queue.is_empty() && !state.autoplay {
+                state.worker_running = false;
+                state.current = None;
+                state.cancellation = None;
+                break;
+            }
+        }
+    });
+}
+
+async fn run_playback_session(
+    room_id: &str,
+    player: &Arc<Mutex<PlayerState>>,
+    matrix: &MatrixClient,
+    subsonic: &SubsonicClient,
+    playback: &PlaybackConfig,
+) -> Result<()> {
+    let rtc = MatrixRtcSession::join(
+        matrix.http.clone(),
+        matrix.homeserver.clone(),
+        matrix.access_token.clone(),
+        &matrix.user_id,
+        room_id,
+        playback.device_id.as_deref(),
+        playback.rtc_service_url.as_deref(),
+    )
+    .await?;
+    let audio = match LiveKitAudioPublisher::connect(&rtc.livekit_url, &rtc.livekit_jwt).await {
+        Ok(audio) => audio,
+        Err(error) => {
+            if let Err(leave_error) = rtc.leave().await {
+                bail!("{error:#}; additionally failed to leave MatrixRTC call: {leave_error:#}");
+            }
+            return Err(error).context("could not connect the LiveKit audio publisher");
+        }
+    };
+
+    let rtc = Arc::new(rtc);
+    let renewal_stop = CancellationToken::new();
+    let renewal_abort = CancellationToken::new();
+    let renewal_task = tokio::spawn(renew_call_membership(
+        Arc::clone(&rtc),
+        renewal_stop.clone(),
+        renewal_abort.clone(),
+    ));
+    let playback_result = playback_loop(
+        room_id,
+        player,
+        matrix,
+        subsonic,
+        playback,
+        &audio,
+        &renewal_abort,
+    )
+    .await;
+    renewal_stop.cancel();
+    let renewal_result = match renewal_task.await {
+        Ok(result) => result,
+        Err(error) => Err(error).context("MatrixRTC membership renewal task failed"),
+    };
+    if let Err(error) = audio.disconnect().await {
+        eprintln!("failed to disconnect LiveKit in {room_id}: {error:#}");
+    }
+    if let Err(error) = rtc.leave().await {
+        eprintln!("failed to leave MatrixRTC in {room_id}: {error:#}");
+    }
+    playback_result?;
+    renewal_result
+}
+
+async fn renew_call_membership(
+    rtc: Arc<MatrixRtcSession>,
+    stop: CancellationToken,
+    abort_playback: CancellationToken,
+) -> Result<()> {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(30 * 60));
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            _ = interval.tick() => {
+                if let Err(error) = rtc.renew_membership().await {
+                    abort_playback.cancel();
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+async fn playback_loop(
+    room_id: &str,
+    player: &Arc<Mutex<PlayerState>>,
+    matrix: &MatrixClient,
+    subsonic: &SubsonicClient,
+    playback: &PlaybackConfig,
+    audio: &LiveKitAudioPublisher,
+    renewal_abort: &CancellationToken,
+) -> Result<()> {
+    loop {
+        if renewal_abort.is_cancelled() || player.lock().await.disconnect_requested {
+            return Ok(());
+        }
+        let next = {
+            let mut state = player.lock().await;
+            if let Some(track) = state.queue.pop_front() {
+                Some(track)
+            } else if state.autoplay {
+                None
+            } else {
+                return Ok(());
+            }
+        };
+        let track = match next {
+            Some(track) => track,
+            None => subsonic.random_track().await?,
+        };
+        let title = display_track(&track);
+        let cancellation = renewal_abort.child_token();
+        {
+            let mut state = player.lock().await;
+            if state.disconnect_requested || renewal_abort.is_cancelled() {
+                state.queue.push_front(track);
+                return Ok(());
+            }
+            state.current = Some(title.clone());
+            state.cancellation = Some(cancellation.clone());
+        }
+        if let Err(error) = matrix
+            .send_message(room_id, &format!("Now playing: {title}"))
+            .await
+        {
+            let mut state = player.lock().await;
+            state.queue.push_front(track);
+            state.current = None;
+            state.cancellation = None;
+            return Err(error).context("failed to announce the current track");
+        }
+
+        let stream = match subsonic.stream(&track).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                player.lock().await.queue.push_front(track);
+                return Err(error);
+            }
+        };
+        if renewal_abort.is_cancelled() || player.lock().await.disconnect_requested {
+            let mut state = player.lock().await;
+            state.queue.push_front(track);
+            state.current = None;
+            state.cancellation = None;
+            return Ok(());
+        }
+        match audio
+            .play_stream(&playback.ffmpeg_path, stream, cancellation)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                let mut state = player.lock().await;
+                if state.disconnect_requested || renewal_abort.is_cancelled() {
+                    state.queue.push_front(track);
+                    state.current = None;
+                    state.cancellation = None;
+                    return Ok(());
+                }
+            }
+            Err(error) => {
+                player.lock().await.queue.push_front(track);
+                return Err(error);
+            }
+        }
+        let mut state = player.lock().await;
+        state.current = None;
+        state.cancellation = None;
+    }
 }
 
 fn display_track(track: &Track) -> String {
