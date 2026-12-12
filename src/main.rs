@@ -89,7 +89,6 @@ struct MatrixClient {
 struct PlayerState {
     queue: VecDeque<Track>,
     autoplay: bool,
-    disconnect_requested: bool,
     worker_running: bool,
     current: Option<String>,
     cancellation: Option<CancellationToken>,
@@ -347,25 +346,19 @@ async fn handle_command(
         Command::Play(query) => {
             let track = subsonic.search_track(query).await?;
             let title = display_track(&track);
-            let mut state = player.lock().await;
-            state.disconnect_requested = false;
-            state.queue.push_back(track);
+            player.lock().await.queue.push_back(track);
             format!("Queued {title}.")
         }
         Command::Next(query) => {
             let track = subsonic.search_track(query).await?;
             let title = display_track(&track);
-            let mut state = player.lock().await;
-            state.disconnect_requested = false;
-            state.queue.push_front(track);
+            player.lock().await.queue.push_front(track);
             format!("Added {title} to the front of the queue.")
         }
         Command::Disco(artist) => {
             let tracks = subsonic.discography(artist).await?;
             let count = tracks.len();
-            let mut state = player.lock().await;
-            state.disconnect_requested = false;
-            state.queue.extend(tracks);
+            player.lock().await.queue.extend(tracks);
             format!("Queued {count} tracks from {artist}.")
         }
         Command::Queue => {
@@ -432,18 +425,9 @@ async fn handle_command(
             }
             format!("Stopped playback and cleared {stopped} queued tracks.")
         }
-        Command::Disconnect => {
-            let mut state = player.lock().await;
-            state.disconnect_requested = true;
-            if let Some(cancellation) = &state.cancellation {
-                cancellation.cancel();
-            }
-            "Disconnected from voice and paused playback; queued tracks are preserved.".to_owned()
-        }
         Command::ToggleAutoplay => {
             let mut state = player.lock().await;
             state.autoplay = !state.autoplay;
-            state.disconnect_requested = false;
             format!(
                 "Autoplay {}.",
                 if state.autoplay {
@@ -469,14 +453,12 @@ async fn handle_command(
         Command::Playlist(name) => {
             let tracks = subsonic.playlist_tracks(name).await?;
             let count = tracks.len();
-            let mut state = player.lock().await;
-            state.disconnect_requested = false;
-            state.queue.extend(tracks);
+            player.lock().await.queue.extend(tracks);
             format!("Queued {count} tracks from playlist {name}.")
         }
         Command::Help => {
             format!(
-                "Commands: {prefix}play <search>, {prefix}next <search>, {prefix}disco <artist>, {prefix}queue, {prefix}clear, {prefix}shuffle, {prefix}skip, {prefix}stop, /disconnect ({prefix}disconnect), {prefix}autoplay, {prefix}playlists, {prefix}playlist <name>."
+                "Commands: {prefix}play <search>, {prefix}next <search>, {prefix}disco <artist>, {prefix}queue, {prefix}clear, {prefix}shuffle, {prefix}skip, {prefix}stop, {prefix}autoplay, {prefix}playlists, {prefix}playlist <name>."
             )
         }
     };
@@ -511,10 +493,7 @@ async fn start_player_if_needed(
 ) {
     let should_start = {
         let mut state = player.lock().await;
-        if state.worker_running
-            || state.disconnect_requested
-            || (state.queue.is_empty() && !state.autoplay)
-        {
+        if state.worker_running || (state.queue.is_empty() && !state.autoplay) {
             false
         } else {
             state.worker_running = true;
@@ -546,12 +525,6 @@ async fn start_player_if_needed(
             }
 
             let mut state = player.lock().await;
-            if state.disconnect_requested {
-                state.worker_running = false;
-                state.current = None;
-                state.cancellation = None;
-                break;
-            }
             if state.queue.is_empty() && !state.autoplay {
                 state.worker_running = false;
                 state.current = None;
@@ -652,7 +625,7 @@ async fn playback_loop(
     renewal_abort: &CancellationToken,
 ) -> Result<()> {
     loop {
-        if renewal_abort.is_cancelled() || player.lock().await.disconnect_requested {
+        if renewal_abort.is_cancelled() {
             return Ok(());
         }
         let next = {
@@ -673,7 +646,7 @@ async fn playback_loop(
         let cancellation = renewal_abort.child_token();
         {
             let mut state = player.lock().await;
-            if state.disconnect_requested || renewal_abort.is_cancelled() {
+            if renewal_abort.is_cancelled() {
                 state.queue.push_front(track);
                 return Ok(());
             }
@@ -698,7 +671,7 @@ async fn playback_loop(
                 return Err(error);
             }
         };
-        if renewal_abort.is_cancelled() || player.lock().await.disconnect_requested {
+        if renewal_abort.is_cancelled() {
             let mut state = player.lock().await;
             state.queue.push_front(track);
             state.current = None;
@@ -712,7 +685,7 @@ async fn playback_loop(
             Ok(true) => {}
             Ok(false) => {
                 let mut state = player.lock().await;
-                if state.disconnect_requested || renewal_abort.is_cancelled() {
+                if renewal_abort.is_cancelled() {
                     state.queue.push_front(track);
                     state.current = None;
                     state.cancellation = None;

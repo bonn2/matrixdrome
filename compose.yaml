@@ -1,6 +1,6 @@
 services:
   matrixdrome:
-    image: 192.168.1.101:3000/lemonjoey/matrixdrome:0.1.0
+    image: 192.168.1.101:3000/lemonjoey/matrixdrome:0.1.1
     pull_policy: always
     container_name: matrixdrome
     env_file:

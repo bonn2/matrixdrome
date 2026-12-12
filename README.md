@@ -13,19 +13,18 @@ The initial command contract is:
 | `!clear` | Clear pending tracks |
 | `!shuffle` | Shuffle pending tracks |
 | `!skip` | Skip the current track |
-| `!stop` | Stop playback and clear the queue |
-| `/disconnect` or `!disconnect` | Leave voice and pause playback, preserving the queue |
+| `!stop` | Stop playback, clear the queue, and leave the voice call |
 | `!autoplay` | Toggle autoplay |
 | `!playlists` | List Subsonic playlists |
 | `!playlist <name>` | Queue a playlist |
 
-The bot connects to Matrix, listens for prefixed room messages, resolves songs and playlists from a Subsonic-compatible server, and maintains an in-memory queue per room. It requests the original Subsonic stream (`format=raw`), then converts it to 48 kHz stereo PCM for LiveKit and requests a 510 kbps maximum Opus bitrate. WebRTC may adapt bitrate to network conditions, and Opus is lossy, so this is not bit-perfect FLAC playback. Call membership is renewed every 30 minutes while playback is active. `/disconnect` leaves the call and pauses playback without clearing the queue; a subsequent play, playlist, discography, or autoplay action resumes playback. Queue state is not persisted across restarts. Encrypted call media is not supported.
+The bot connects to Matrix, listens for prefixed room messages, resolves songs and playlists from a Subsonic-compatible server, and maintains an in-memory queue per room. It requests the original Subsonic stream (`format=raw`), then converts it to 48 kHz stereo PCM for LiveKit and requests a 510 kbps maximum Opus bitrate. WebRTC may adapt bitrate to network conditions, and Opus is lossy, so this is not bit-perfect FLAC playback. Call membership is renewed every 30 minutes while playback is active. `!stop` stops playback, clears the queue, and leaves the voice call. Queue state is not persisted across restarts. Encrypted call media is not supported.
 
 The homeserver must expose a LiveKit focus. The bot account must be joined to the room and have permission to send `org.matrix.msc3401.call.member` state events (often power level 50 in existing rooms). Make sure the configured FFmpeg binary exists in the bot runtime and that outbound Matrix/LiveKit connectivity, including UDP media traffic, is available.
 
-## Secrets and local configuration
+## Configuration
 
-I have not opened or accessed `.env`, and this project does not include credentials. Keep your secrets in your local `.env` file; populate it yourself. The bot reads `MATRIX_HOMESERVER`, `MATRIX_USER_ID`, `MATRIX_ACCESS_TOKEN`, `SUBSONIC_SERVER`, `SUBSONIC_USER`, and `SUBSONIC_PASSWORD`. `MATRIX_ROOM_ID`, `MATRIX_DEVICE_ID`, `MATRIXRTC_SERVICE_URL`, `BOT_PREFIX`, and `FFMPEG_PATH` are optional. `MATRIXRTC_SERVICE_URL` overrides homeserver transport discovery; `FFMPEG_PATH` defaults to `ffmpeg`.
+Populate the required settings in your local `.env` file. The bot reads `MATRIX_HOMESERVER`, `MATRIX_USER_ID`, `MATRIX_ACCESS_TOKEN`, `SUBSONIC_SERVER`, `SUBSONIC_USER`, and `SUBSONIC_PASSWORD`. `MATRIX_ROOM_ID`, `MATRIX_DEVICE_ID`, `MATRIXRTC_SERVICE_URL`, `BOT_PREFIX`, and `FFMPEG_PATH` are optional. `MATRIXRTC_SERVICE_URL` overrides homeserver transport discovery; `FFMPEG_PATH` defaults to `ffmpeg`.
 
 ## Development
 
@@ -37,7 +36,7 @@ cargo test
 
 ## Docker deployment
 
-Docker Compose keeps the bot isolated from other services. The production Compose file pulls the versioned image from the Forgejo Container Registry. Install Docker Engine and the Compose plugin in the Proxmox LXC, then copy `.env.example` to `.env` and fill in the values yourself.
+Docker Compose keeps the bot isolated from other services. Each Forgejo container release is published with both a versioned tag and a rolling `latest` tag. The production Compose file uses the versioned tag for predictable updates. Install Docker Engine and the Compose plugin in the Proxmox LXC, then copy `.env.example` to `.env` and fill in the values yourself.
 
 The current Forgejo registry endpoint is HTTP at `192.168.1.101:3000`. Docker requires explicitly allowing this insecure registry on each Docker host. On the Proxmox LXC, add the following property to `/etc/docker/daemon.json`, preserving any existing settings:
 
@@ -63,7 +62,7 @@ docker compose up -d
 docker compose logs -f matrixdrome
 ```
 
-To update to a newly published version, update the image tag in `compose.yaml`, then run `docker compose pull` and `docker compose up -d`. Stop it with `docker compose down`. The container runs as a non-root user, has a read-only root filesystem, drops Linux capabilities, and has memory/CPU limits. Queue state is in memory and will be lost when the container restarts. Allow outbound Matrix HTTPS and LiveKit signaling/media traffic from the LXC.
+To update to a newly published version, update the image tag in `compose.yaml`, then run `docker compose pull` and `docker compose up -d`. To follow the rolling release instead, change the image tag to `latest`. Stop it with `docker compose down`. The container runs as a non-root user, has a read-only root filesystem, drops Linux capabilities, and has memory/CPU limits. Queue state is in memory and will be lost when the container restarts. Allow outbound Matrix HTTPS and LiveKit signaling/media traffic from the LXC.
 
 For local development, build the image directly with `docker build -t matrixdrome:local .`; `.dockerignore` keeps `.env` and other environment files out of the build context.
 
