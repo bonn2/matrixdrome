@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Play(String),
+    Pick(usize),
     Next(String),
     Disco(String),
     Queue,
@@ -19,6 +20,7 @@ pub enum ParseError {
     Empty,
     Unknown(String),
     MissingArgument(&'static str),
+    InvalidArgument(&'static str),
 }
 
 impl Command {
@@ -48,6 +50,15 @@ impl Command {
             "play" | "p" => required_argument("play", argument)
                 .map(Self::Play)
                 .map(Some),
+            "pick" => {
+                let selection = required_argument("pick", argument)?;
+                let selection = selection
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|selection| *selection > 0)
+                    .ok_or(ParseError::InvalidArgument("pick"))?;
+                Ok(Some(Self::Pick(selection)))
+            }
             "next" | "n" => required_argument("next", argument)
                 .map(Self::Next)
                 .map(Some),
@@ -106,6 +117,18 @@ mod tests {
         assert_eq!(
             Command::parse("!play", "!"),
             Err(ParseError::MissingArgument("play"))
+        );
+    }
+
+    #[test]
+    fn parses_positive_search_result_selection() {
+        assert_eq!(
+            Command::parse("!pick 5", "!").unwrap(),
+            Some(Command::Pick(5))
+        );
+        assert_eq!(
+            Command::parse("!pick 0", "!"),
+            Err(ParseError::InvalidArgument("pick"))
         );
     }
 

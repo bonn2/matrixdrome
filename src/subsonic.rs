@@ -1,6 +1,7 @@
-use std::env;
+use std::{collections::HashSet, env};
 
 use anyhow::{Context, Result, bail};
+use futures_util::{StreamExt, stream};
 use md5::{Digest, Md5};
 use rand::{Rng, distr::Alphanumeric};
 use reqwest::{Client, Url};
@@ -13,6 +14,12 @@ pub struct Track {
     pub artist: String,
     pub album: String,
     pub duration_seconds: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Artist {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +142,34 @@ impl SubsonicClient {
     }
 
     pub async fn search_track(&self, query: &str) -> Result<Track> {
+        self.search_tracks(query)
+            .await?
+            .into_iter()
+            .next()
+            .with_context(|| format!("No songs matched '{query}'"))
+    }
+
+    pub async fn search_tracks(&self, query: &str) -> Result<Vec<Track>> {
+        let tracks = self.search_track_query(query).await?;
+        if !tracks.is_empty() {
+            return Ok(tracks);
+        }
+
+        let candidates = self
+            .search_track_queries(fallback_track_terms(query))
+            .await?;
+        let similar = rank_similar_tracks(query, candidates);
+        if !similar.is_empty() {
+            return Ok(similar);
+        }
+
+        let candidates = self
+            .search_track_queries(fallback_track_fragments(query))
+            .await?;
+        Ok(rank_similar_tracks(query, candidates))
+    }
+
+    async fn search_track_query(&self, query: &str) -> Result<Vec<Track>> {
         let response = self
             .call(
                 "search3",
@@ -146,13 +181,36 @@ impl SubsonicClient {
                 ],
             )
             .await?;
-        let songs = response
+        let Some(songs) = response
             .get("searchResult3")
             .and_then(|result| result.get("song"))
-            .ok_or_else(|| anyhow::anyhow!("No songs matched '{query}'"))?;
-        first_or_many(songs)
-            .and_then(parse_track)
-            .ok_or_else(|| anyhow::anyhow!("No songs matched '{query}'"))
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(all_or_many(songs)
+            .into_iter()
+            .filter_map(parse_track)
+            .take(10)
+            .collect())
+    }
+
+    async fn search_track_queries(&self, queries: Vec<String>) -> Result<Vec<Track>> {
+        let results = stream::iter(queries)
+            .map(|query| async move { self.search_track_query(&query).await })
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut seen = HashSet::new();
+        let mut tracks = Vec::new();
+        for result in results {
+            for track in result? {
+                if seen.insert(track.id.clone()) {
+                    tracks.push(track);
+                }
+            }
+        }
+        Ok(tracks)
     }
 
     pub async fn random_track(&self) -> Result<Track> {
@@ -198,7 +256,11 @@ impl SubsonicClient {
             .into_iter()
             .find(|playlist| playlist.name.eq_ignore_ascii_case(name))
             .with_context(|| format!("playlist '{name}' was not found"))?;
-        let response = self.call("getPlaylist", &[("id", &playlist.id)]).await?;
+        self.playlist_tracks_by_id(&playlist.id).await
+    }
+
+    pub async fn playlist_tracks_by_id(&self, playlist_id: &str) -> Result<Vec<Track>> {
+        let response = self.call("getPlaylist", &[("id", playlist_id)]).await?;
         let Some(entries) = response
             .get("playlist")
             .and_then(|playlist| playlist.get("entry"))
@@ -212,25 +274,34 @@ impl SubsonicClient {
     }
 
     pub async fn discography(&self, artist_query: &str) -> Result<Vec<Track>> {
-        let response = self
-            .call(
-                "search3",
-                &[
-                    ("query", artist_query),
-                    ("songCount", "0"),
-                    ("albumCount", "0"),
-                    ("artistCount", "10"),
-                ],
-            )
-            .await?;
-        let artist = response
-            .get("searchResult3")
-            .and_then(|result| result.get("artist"))
-            .and_then(first_or_many)
-            .ok_or_else(|| anyhow::anyhow!("No artist matched '{artist_query}'"))?;
-        let artist_id = string_field(artist, "id")
-            .with_context(|| format!("artist '{artist_query}' has no Subsonic ID"))?;
-        let response = self.call("getArtist", &[("id", &artist_id)]).await?;
+        let artist = self
+            .search_artists(artist_query)
+            .await?
+            .into_iter()
+            .next()
+            .with_context(|| format!("No artist matched '{artist_query}'"))?;
+        self.artist_discography(&artist).await
+    }
+
+    pub async fn search_artists(&self, query: &str) -> Result<Vec<Artist>> {
+        let response = self.call("getArtists", &[]).await?;
+        let Some(indexes) = response
+            .get("artists")
+            .and_then(|artists| artists.get("index"))
+        else {
+            return Ok(Vec::new());
+        };
+        let artists = all_or_many(indexes)
+            .into_iter()
+            .filter_map(|index| index.get("artist"))
+            .flat_map(all_or_many)
+            .filter_map(parse_artist)
+            .collect();
+        Ok(rank_similar_artists(query, artists))
+    }
+
+    pub async fn artist_discography(&self, artist: &Artist) -> Result<Vec<Track>> {
+        let response = self.call("getArtist", &[("id", &artist.id)]).await?;
         let albums = response
             .get("artist")
             .and_then(|artist| artist.get("album"))
@@ -248,10 +319,160 @@ impl SubsonicClient {
             }
         }
         if tracks.is_empty() {
-            bail!("No tracks found for artist '{artist_query}'");
+            bail!("No tracks found for artist '{}'", artist.name);
         }
         Ok(tracks)
     }
+}
+
+fn fallback_track_terms(query: &str) -> Vec<String> {
+    let normalized_query = normalize_search_text(query);
+    let mut seen = HashSet::new();
+    let words = query
+        .split_whitespace()
+        .map(|word| {
+            word.chars()
+                .filter(|character| character.is_alphanumeric())
+                .collect::<String>()
+        })
+        .filter(|word| !word.is_empty())
+        .filter(|word| normalize_search_text(word) != normalized_query)
+        .collect::<Vec<_>>();
+    let mut terms = Vec::new();
+
+    for phrase_len in (2..=3).rev() {
+        for start in 0..words.len().saturating_sub(phrase_len - 1) {
+            let phrase = words[start..start + phrase_len].join(" ");
+            if seen.insert(normalize_search_text(&phrase)) {
+                terms.push(phrase);
+            }
+        }
+    }
+    for word in words {
+        if word.chars().count() >= 3 && seen.insert(normalize_search_text(&word)) {
+            terms.push(word);
+        }
+    }
+    terms.into_iter().take(10).collect()
+}
+
+fn fallback_track_fragments(query: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut fragments = Vec::new();
+    for word in query.split_whitespace() {
+        let normalized = normalize_search_text(word);
+        let characters = normalized.chars().collect::<Vec<_>>();
+        if characters.len() == 3 {
+            for omitted in 0..characters.len() {
+                let fragment = characters
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != omitted)
+                    .map(|(_, character)| character)
+                    .collect::<String>();
+                if seen.insert(fragment.clone()) {
+                    fragments.push(fragment);
+                }
+            }
+        } else if characters.len() >= 4 {
+            for start in 0..=characters.len() - 3 {
+                let fragment = characters[start..start + 3].iter().collect::<String>();
+                if seen.insert(fragment.clone()) {
+                    fragments.push(fragment);
+                }
+            }
+        }
+    }
+    if fragments.len() <= 8 {
+        return fragments;
+    }
+    (0..8)
+        .map(|index| {
+            let position = index * (fragments.len() - 1) / 7;
+            fragments[position].clone()
+        })
+        .collect()
+}
+
+fn rank_similar_tracks(query: &str, tracks: Vec<Track>) -> Vec<Track> {
+    let query = normalize_search_text(query);
+    let query_chars = query.chars().collect::<Vec<_>>();
+    let threshold = (query_chars.len() / 4).max(1);
+    let mut candidates = tracks
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, track)| {
+            let title = normalize_search_text(&track.title);
+            let artist = normalize_search_text(&track.artist);
+            let album = normalize_search_text(&track.album);
+            let artist_title = format!("{artist}{title}");
+            let title_artist = format!("{title}{artist}");
+            let full_metadata = format!("{artist}{title}{album}");
+            let full_metadata_reversed = format!("{title}{album}{artist}");
+            let distance = [
+                title,
+                artist,
+                album,
+                artist_title,
+                title_artist,
+                full_metadata,
+                full_metadata_reversed,
+            ]
+            .iter()
+            .map(|value| edit_distance(&query_chars, &value.chars().collect::<Vec<_>>()))
+            .min()?;
+            (distance <= threshold).then_some((distance, index, track))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|(distance, index, _)| (*distance, *index));
+    candidates
+        .into_iter()
+        .take(10)
+        .map(|(_, _, track)| track)
+        .collect()
+}
+
+fn rank_similar_artists(query: &str, artists: Vec<Artist>) -> Vec<Artist> {
+    let query = normalize_search_text(query);
+    let query_chars = query.chars().collect::<Vec<_>>();
+    let threshold = (query_chars.len() / 4).max(1);
+    let mut candidates = artists
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, artist)| {
+            let name = normalize_search_text(&artist.name);
+            let distance = edit_distance(&query_chars, &name.chars().collect::<Vec<_>>());
+            (distance <= threshold).then_some((distance, index, artist))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|(distance, index, _)| (*distance, *index));
+    candidates
+        .into_iter()
+        .take(10)
+        .map(|(_, _, artist)| artist)
+        .collect()
+}
+
+fn normalize_search_text(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn edit_distance(left: &[char], right: &[char]) -> usize {
+    let mut previous = (0..=right.len()).collect::<Vec<_>>();
+    for (left_index, left_char) in left.iter().enumerate() {
+        let mut current = vec![left_index + 1; right.len() + 1];
+        for (right_index, right_char) in right.iter().enumerate() {
+            current[right_index + 1] = (previous[right_index + 1] + 1)
+                .min(current[right_index] + 1)
+                .min(previous[right_index] + usize::from(left_char != right_char));
+        }
+        previous = current;
+    }
+    previous[right.len()]
 }
 
 fn required_env(name: &str) -> Result<String> {
@@ -300,6 +521,13 @@ fn parse_track(value: &Value) -> Option<Track> {
     })
 }
 
+fn parse_artist(value: &Value) -> Option<Artist> {
+    Some(Artist {
+        id: string_field(value, "id")?,
+        name: string_field(value, "name")?,
+    })
+}
+
 fn parse_playlist(value: &Value) -> Option<Playlist> {
     Some(Playlist {
         id: string_field(value, "id")?,
@@ -315,7 +543,10 @@ fn parse_playlist(value: &Value) -> Option<Playlist> {
 mod tests {
     use serde_json::json;
 
-    use super::{all_or_many, parse_playlist, parse_track};
+    use super::{
+        all_or_many, fallback_track_fragments, fallback_track_terms, parse_artist, parse_playlist,
+        parse_track, rank_similar_tracks,
+    };
 
     #[test]
     fn parses_single_and_multiple_subsonic_results() {
@@ -337,5 +568,57 @@ mod tests {
                 song_count: 4
             }
         );
+    }
+
+    #[test]
+    fn parses_artist_metadata() {
+        let artist = json!({"id": "17", "name": "Miles Davis"});
+        assert_eq!(
+            parse_artist(&artist).unwrap(),
+            super::Artist {
+                id: "17".to_owned(),
+                name: "Miles Davis".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn suggests_tracks_when_a_query_has_a_one_letter_typo() {
+        let tracks = vec![super::Track {
+            id: "1".to_owned(),
+            title: "Smells Like Teen Spirit".to_owned(),
+            artist: "Nirvana".to_owned(),
+            album: "Nevermind".to_owned(),
+            duration_seconds: 301,
+        }];
+        assert_eq!(
+            rank_similar_tracks("Smelps Like Teen Spirit", tracks)[0].title,
+            "Smells Like Teen Spirit"
+        );
+        let reversed = vec![super::Track {
+            id: "2".to_owned(),
+            title: "All My Loving".to_owned(),
+            artist: "The Beatles".to_owned(),
+            album: "With the Beatles".to_owned(),
+            duration_seconds: 180,
+        }];
+        assert_eq!(
+            rank_similar_tracks("All My Roving The Beatles", reversed)[0].title,
+            "All My Loving"
+        );
+    }
+
+    #[test]
+    fn fallback_search_terms_include_adjacent_word_phrases() {
+        let terms = fallback_track_terms("the beatles all my roving");
+        assert!(terms.contains(&"all my roving".to_owned()));
+        assert!(terms.contains(&"all my".to_owned()));
+    }
+
+    #[test]
+    fn generates_bounded_substring_searches_for_fuzzy_track_fallback() {
+        let fragments = fallback_track_fragments("smelps");
+        assert!(fragments.contains(&"sme".to_owned()));
+        assert!(fragments.len() <= 8);
     }
 }

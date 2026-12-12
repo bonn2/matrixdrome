@@ -6,9 +6,10 @@ The initial command contract is:
 
 | Command | Purpose |
 | --- | --- |
-| `!play <track search>` | Add the best matching song to the room queue and start playback |
-| `!next <track search>` | Put the best matching song next in the queue |
-| `!disco <artist>` | Queue an artist's discography |
+| `!play <track search>` | Play an exact match, or show up to 10 similar tracks |
+| `!next <track search>` | Put an exact match next, or show up to 10 similar tracks |
+| `!pick <number>` | Select a track, artist, or playlist from the latest results |
+| `!disco <artist>` | Queue an exact artist's discography, or show similar artists |
 | `!queue` | Show the current queue |
 | `!clear` | Clear pending tracks |
 | `!shuffle` | Shuffle pending tracks |
@@ -16,9 +17,13 @@ The initial command contract is:
 | `!stop` | Stop playback, clear the queue, and leave the voice call |
 | `!autoplay` | Toggle autoplay |
 | `!playlists` | List Subsonic playlists |
-| `!playlist <name>` | Queue a playlist |
+| `!playlist <name>` | Queue an exact playlist, or show similar playlists |
+
+`!play` and `!next` queue a unique exact track match immediately, whether you enter artist or track title first. Otherwise, they show up to 10 similar tracks; use `!pick <number>` to choose one. `!next` puts the selected track at the front of the queue. `!disco` queues the full discography when the artist name matches exactly; otherwise it lists up to 10 similar artists for you to pick from. `!playlist` queues a playlist with an exact name match; otherwise it lists similar playlists. Picking an artist queues that artist's full discography, and picking a playlist queues that full playlist. A new search replaces the previous results for that room.
 
 The bot requests the original Subsonic stream (`format=raw`), then converts it to 48 kHz stereo PCM for LiveKit. The maximum Opus bitrate defaults to 128 kbps and can be configured from 6 to 510 kbps with `AUDIO_MAX_BITRATE_KBPS`. WebRTC may adapt bitrate to network conditions, and Opus is lossy, so this is not bit-perfect FLAC playback. Call membership is renewed every 30 minutes while playback is active.
+
+The locally vendored LiveKit SDK marks the music publication as stereo in its track metadata so the SFU can prepare stereo subscriber tracks. The publisher disables RTP RED so Matrix clients receive the Opus track directly. The bot does not auto-subscribe to other participants' audio.
 
 ## Requirements and limitations
 

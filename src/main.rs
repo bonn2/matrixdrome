@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use matrixdrome::audio::LiveKitAudioPublisher;
 use matrixdrome::command::{Command, ParseError};
 use matrixdrome::rtc::MatrixRtcSession;
-use matrixdrome::subsonic::{SubsonicClient, Track};
+use matrixdrome::subsonic::{Artist, Playlist, SubsonicClient, Track};
 
 static TRANSACTION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -105,10 +105,27 @@ struct MatrixClient {
 #[derive(Default)]
 struct PlayerState {
     queue: VecDeque<Track>,
+    pending_selection: Option<PendingSelection>,
     autoplay: bool,
     worker_running: bool,
     current: Option<String>,
     cancellation: Option<CancellationToken>,
+}
+
+enum PendingSelection {
+    Tracks { tracks: Vec<Track>, add_next: bool },
+    Artists(Vec<Artist>),
+    Playlists(Vec<Playlist>),
+}
+
+impl PendingSelection {
+    fn len(&self) -> usize {
+        match self {
+            Self::Tracks { tracks, .. } => tracks.len(),
+            Self::Artists(artists) => artists.len(),
+            Self::Playlists(playlists) => playlists.len(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -341,6 +358,12 @@ async fn run() -> Result<()> {
                     Err(ParseError::MissingArgument(name)) => {
                         format!("Usage: {prefix}{name} <search>")
                     }
+                    Err(ParseError::InvalidArgument("pick")) => {
+                        format!("Usage: {prefix}pick <positive result number>")
+                    }
+                    Err(ParseError::InvalidArgument(name)) => {
+                        format!("Invalid argument for {prefix}{name}.")
+                    }
                     Err(ParseError::Unknown(_)) | Err(ParseError::Empty) => {
                         format!("Unknown command. Use {prefix}help.")
                     }
@@ -361,24 +384,42 @@ async fn handle_command(
     matrix: &MatrixClient,
     playback: &PlaybackConfig,
 ) -> Result<String> {
+    let mut should_start_player = false;
     let response = match command {
-        Command::Play(query) => {
-            let track = subsonic.search_track(query).await?;
-            let title = display_track(&track);
-            player.lock().await.queue.push_back(track);
-            format!("Queued {title}.")
+        Command::Play(query) | Command::Next(query) => {
+            let add_next = matches!(command, Command::Next(_));
+            let results = subsonic.search_tracks(query).await?;
+            let (response, start_player) =
+                present_track_results(&player, query, results, prefix, add_next).await;
+            should_start_player = start_player;
+            response
         }
-        Command::Next(query) => {
-            let track = subsonic.search_track(query).await?;
-            let title = display_track(&track);
-            player.lock().await.queue.push_front(track);
-            format!("Added {title} to the front of the queue.")
+        Command::Pick(selection) => {
+            let (response, start_player) =
+                pick_result(*selection, &player, subsonic, prefix).await?;
+            should_start_player = start_player;
+            response
         }
         Command::Disco(artist) => {
-            let tracks = subsonic.discography(artist).await?;
-            let count = tracks.len();
-            player.lock().await.queue.extend(tracks);
-            format!("Queued {count} tracks from {artist}.")
+            let artists = subsonic.search_artists(artist).await?;
+            if let Some(index) = unique_name_match(
+                artist,
+                artists.iter().map(|candidate| candidate.name.as_str()),
+            ) {
+                let artist = &artists[index];
+                let tracks = subsonic.artist_discography(artist).await?;
+                let count = tracks.len();
+                player.lock().await.queue.extend(tracks);
+                should_start_player = true;
+                format!("Queued {count} tracks from {}.", artist.name)
+            } else if artists.is_empty() {
+                player.lock().await.pending_selection = None;
+                format!("No similar artists found for '{artist}'.")
+            } else {
+                let response = format_artist_results(&artists, prefix);
+                player.lock().await.pending_selection = Some(PendingSelection::Artists(artists));
+                response
+            }
         }
         Command::Queue => {
             let state = player.lock().await;
@@ -470,26 +511,42 @@ async fn handle_command(
             }
         }
         Command::Playlist(name) => {
-            let tracks = subsonic.playlist_tracks(name).await?;
-            let count = tracks.len();
-            player.lock().await.queue.extend(tracks);
-            format!("Queued {count} tracks from playlist {name}.")
+            let playlists = similar_playlists(name, subsonic.playlists().await?);
+            if let Some(index) = unique_name_match(
+                name,
+                playlists.iter().map(|playlist| playlist.name.as_str()),
+            ) {
+                let playlist = &playlists[index];
+                let tracks = subsonic.playlist_tracks_by_id(&playlist.id).await?;
+                if tracks.is_empty() {
+                    return Ok(format!("Playlist {} is empty.", playlist.name));
+                }
+                let count = tracks.len();
+                player.lock().await.queue.extend(tracks);
+                should_start_player = true;
+                format!("Queued {count} tracks from playlist {}.", playlist.name)
+            } else if playlists.is_empty() {
+                player.lock().await.pending_selection = None;
+                format!("No similar playlists found for '{name}'.")
+            } else {
+                let response = format_playlist_results(&playlists, prefix);
+                player.lock().await.pending_selection =
+                    Some(PendingSelection::Playlists(playlists));
+                response
+            }
         }
         Command::Help => {
             format!(
-                "Commands: {prefix}play <search>, {prefix}next <search>, {prefix}disco <artist>, {prefix}queue, {prefix}clear, {prefix}shuffle, {prefix}skip, {prefix}stop, {prefix}autoplay, {prefix}playlists, {prefix}playlist <name>."
+                "Commands: {prefix}play <track search>, {prefix}next <track search>, {prefix}disco <artist>, {prefix}playlist <name>, {prefix}pick <number>, {prefix}queue, {prefix}clear, {prefix}shuffle, {prefix}skip, {prefix}stop, {prefix}autoplay, {prefix}playlists."
             )
         }
     };
 
-    if matches!(
-        command,
-        Command::Play(_)
-            | Command::Next(_)
-            | Command::Disco(_)
-            | Command::Playlist(_)
-            | Command::ToggleAutoplay
-    ) {
+    if matches!(command, Command::ToggleAutoplay) {
+        should_start_player = true;
+    }
+
+    if should_start_player {
         start_player_if_needed(
             room_id.to_owned(),
             player,
@@ -501,6 +558,103 @@ async fn handle_command(
     }
 
     Ok(response)
+}
+
+async fn present_track_results(
+    player: &Arc<Mutex<PlayerState>>,
+    query: &str,
+    tracks: Vec<Track>,
+    prefix: &str,
+    add_next: bool,
+) -> (String, bool) {
+    if tracks.is_empty() {
+        player.lock().await.pending_selection = None;
+        return ("No matching tracks found.".to_owned(), false);
+    }
+
+    let mut state = player.lock().await;
+    if let Some(index) = unique_exact_match(query, &tracks) {
+        let track = tracks[index].clone();
+        let title = display_track(&track);
+        state.pending_selection = None;
+        if add_next {
+            state.queue.push_front(track);
+            (
+                format!("Exact match; added {title} to the front of the queue."),
+                true,
+            )
+        } else {
+            state.queue.push_back(track);
+            (format!("Exact match; queued {title}."), true)
+        }
+    } else {
+        let response = format_search_results(&tracks, prefix, add_next);
+        state.pending_selection = Some(PendingSelection::Tracks { tracks, add_next });
+        (response, false)
+    }
+}
+
+async fn pick_result(
+    selection: usize,
+    player: &Arc<Mutex<PlayerState>>,
+    subsonic: &SubsonicClient,
+    prefix: &str,
+) -> Result<(String, bool)> {
+    let pending = {
+        let mut state = player.lock().await;
+        let Some(pending) = state.pending_selection.take() else {
+            return Ok((
+                format!(
+                    "There are no pending results. Use {prefix}play, {prefix}next, {prefix}disco, or {prefix}playlist first."
+                ),
+                false,
+            ));
+        };
+        if selection > pending.len() {
+            let result_count = pending.len();
+            state.pending_selection = Some(pending);
+            return Ok((format!("Choose a result from 1 to {result_count}."), false));
+        }
+        pending
+    };
+
+    match pending {
+        PendingSelection::Tracks {
+            mut tracks,
+            add_next,
+        } => {
+            let track = tracks.remove(selection - 1);
+            let title = display_track(&track);
+            let mut state = player.lock().await;
+            if add_next {
+                state.queue.push_front(track);
+                Ok((format!("Added {title} to the front of the queue."), true))
+            } else {
+                state.queue.push_back(track);
+                Ok((format!("Queued {title}."), true))
+            }
+        }
+        PendingSelection::Artists(mut artists) => {
+            let artist = artists.remove(selection - 1);
+            let tracks = subsonic.artist_discography(&artist).await?;
+            let count = tracks.len();
+            player.lock().await.queue.extend(tracks);
+            Ok((format!("Queued {count} tracks from {}.", artist.name), true))
+        }
+        PendingSelection::Playlists(mut playlists) => {
+            let playlist = playlists.remove(selection - 1);
+            let tracks = subsonic.playlist_tracks_by_id(&playlist.id).await?;
+            if tracks.is_empty() {
+                return Ok((format!("Playlist {} is empty.", playlist.name), false));
+            }
+            let count = tracks.len();
+            player.lock().await.queue.extend(tracks);
+            Ok((
+                format!("Queued {count} tracks from playlist {}.", playlist.name),
+                true,
+            ))
+        }
+    }
 }
 
 async fn start_player_if_needed(
@@ -732,6 +886,122 @@ fn display_track(track: &Track) -> String {
     format!("{} — {}", track.artist, track.title)
 }
 
+fn unique_exact_match(query: &str, tracks: &[Track]) -> Option<usize> {
+    let query = normalize_search_text(query);
+    let mut exact_matches = tracks.iter().enumerate().filter(|(_, track)| {
+        normalize_search_text(&track.title) == query
+            || normalize_search_text(&format!("{} {}", track.artist, track.title)) == query
+            || normalize_search_text(&format!("{} {}", track.title, track.artist)) == query
+    });
+    let (index, _) = exact_matches.next()?;
+    exact_matches.next().is_none().then_some(index)
+}
+
+fn unique_name_match<'a>(query: &str, names: impl Iterator<Item = &'a str>) -> Option<usize> {
+    let query = normalize_search_text(query);
+    let mut exact_matches = names
+        .enumerate()
+        .filter(|(_, name)| normalize_search_text(name) == query);
+    let (index, _) = exact_matches.next()?;
+    exact_matches.next().is_none().then_some(index)
+}
+
+fn similar_playlists(query: &str, playlists: Vec<Playlist>) -> Vec<Playlist> {
+    let normalized_query = normalize_search_text(query);
+    if normalized_query.is_empty() {
+        return Vec::new();
+    }
+    let query_chars = normalized_query.chars().collect::<Vec<_>>();
+    let mut candidates = playlists
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, playlist)| {
+            let normalized_name = normalize_search_text(&playlist.name);
+            let name_chars = normalized_name.chars().collect::<Vec<_>>();
+            let distance = edit_distance(&query_chars, &name_chars);
+            let threshold = (query_chars.len().max(name_chars.len()) / 3).max(2);
+            (normalized_name.contains(&normalized_query)
+                || normalized_query.contains(&normalized_name)
+                || distance <= threshold)
+                .then_some((distance, index, playlist))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|(distance, index, _)| (*distance, *index));
+    candidates
+        .into_iter()
+        .take(10)
+        .map(|(_, _, playlist)| playlist)
+        .collect()
+}
+
+fn edit_distance(left: &[char], right: &[char]) -> usize {
+    let mut previous = (0..=right.len()).collect::<Vec<_>>();
+    for (left_index, left_char) in left.iter().enumerate() {
+        let mut current = vec![left_index + 1; right.len() + 1];
+        for (right_index, right_char) in right.iter().enumerate() {
+            current[right_index + 1] = (previous[right_index + 1] + 1)
+                .min(current[right_index] + 1)
+                .min(previous[right_index] + usize::from(left_char != right_char));
+        }
+        previous = current;
+    }
+    previous[right.len()]
+}
+
+fn normalize_search_text(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn format_search_results(tracks: &[Track], prefix: &str, add_next: bool) -> String {
+    let results = tracks
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            format!(
+                "{}. {} — {} ({})",
+                index + 1,
+                track.artist,
+                track.title,
+                track.album
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let action = if add_next { "add it next" } else { "queue it" };
+    format!("Search results:\n{results}\nChoose a track to {action} with {prefix}pick <number>.")
+}
+
+fn format_artist_results(artists: &[Artist], prefix: &str) -> String {
+    let results = artists
+        .iter()
+        .enumerate()
+        .map(|(index, artist)| format!("{}. {}", index + 1, artist.name))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("Similar artists:\n{results}\nChoose an artist with {prefix}pick <number>.")
+}
+
+fn format_playlist_results(playlists: &[Playlist], prefix: &str) -> String {
+    let results = playlists
+        .iter()
+        .enumerate()
+        .map(|(index, playlist)| {
+            format!(
+                "{}. {} ({} tracks)",
+                index + 1,
+                playlist.name,
+                playlist.song_count
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("Similar playlists:\n{results}\nChoose a playlist with {prefix}pick <number>.")
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
@@ -742,7 +1012,72 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_audio_max_bitrate_kbps;
+    use super::{
+        parse_audio_max_bitrate_kbps, similar_playlists, unique_exact_match, unique_name_match,
+    };
+    use matrixdrome::subsonic::{Playlist, Track};
+
+    fn track(id: &str, artist: &str, title: &str) -> Track {
+        Track {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            artist: artist.to_owned(),
+            album: "Album".to_owned(),
+            duration_seconds: 180,
+        }
+    }
+
+    #[test]
+    fn detects_a_unique_exact_title_or_artist_title_match() {
+        let tracks = [
+            track("1", "Miles Davis", "Blue in Green"),
+            track("2", "Miles Davis", "So What"),
+        ];
+        assert_eq!(unique_exact_match("blue in green", &tracks), Some(0));
+        assert_eq!(
+            unique_exact_match("Miles Davis - So What", &tracks),
+            Some(1)
+        );
+        assert_eq!(unique_exact_match("So What Miles Davis", &tracks), Some(1));
+    }
+
+    #[test]
+    fn does_not_auto_select_when_exact_match_is_ambiguous() {
+        let tracks = [
+            track("1", "Artist", "Song"),
+            track("2", "Other Artist", "Song"),
+        ];
+        assert_eq!(unique_exact_match("Song", &tracks), None);
+    }
+
+    #[test]
+    fn matches_artist_or_playlist_names_exactly_and_ignores_duplicate_names() {
+        let names = ["Miles Davis", "Miles Davies"];
+        assert_eq!(unique_name_match("miles-davis", names.into_iter()), Some(0));
+        assert_eq!(
+            unique_name_match("Miles Davis", ["Miles Davis", "Miles Davis"].into_iter()),
+            None
+        );
+    }
+
+    #[test]
+    fn finds_similarly_spelled_playlist_names() {
+        let playlists = vec![
+            Playlist {
+                id: "1".to_owned(),
+                name: "Jazz Favorites".to_owned(),
+                song_count: 12,
+            },
+            Playlist {
+                id: "2".to_owned(),
+                name: "Heavy Metal".to_owned(),
+                song_count: 8,
+            },
+        ];
+        let matches = similar_playlists("Jazz Favourite", playlists);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "Jazz Favorites");
+    }
 
     #[test]
     fn audio_bitrate_defaults_to_normal_stereo_rate() {
