@@ -105,7 +105,7 @@ From the repository root, create the local configuration file from the example a
 Copy-Item .env.example .env
 ```
 
-On Linux or macOS, use `cp .env.example .env` instead. Keep `.env` private and do not commit it.
+On Linux or macOS, use `cp .env.example .env` instead.
 
 Build and run from the repository root:
 
