@@ -167,7 +167,7 @@ impl SubsonicClient {
     }
 
     pub async fn stream(&self, track: &Track) -> Result<reqwest::Response> {
-        let endpoint = self.endpoint("stream", &[("id", &track.id)])?;
+        let endpoint = self.endpoint("stream", &[("id", &track.id), ("format", "raw")])?;
         let response = self.http.get(endpoint).send().await.map_err(|_| {
             anyhow::anyhow!("Subsonic audio request failed before receiving a response")
         })?;

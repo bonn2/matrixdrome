@@ -246,6 +246,10 @@ struct MatrixEvent {
 }
 
 async fn run() -> Result<()> {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("failed to install the Rustls AWS-LC crypto provider"))?;
+
     let config = Config::load()?;
     let room_filter = config.room_id.clone();
     let prefix = config.prefix.clone();

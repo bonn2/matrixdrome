@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use livekit::{
     Room, RoomOptions,
-    options::TrackPublishOptions,
+    options::{AudioEncoding, TrackPublishOptions},
     track::{LocalAudioTrack, LocalTrack, TrackSource},
     webrtc::{
         audio_source::native::NativeAudioSource,
@@ -19,9 +19,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const SAMPLE_RATE: u32 = 48_000;
-const CHANNELS: u32 = 1;
+const CHANNELS: u32 = 2;
 const SAMPLES_PER_FRAME: usize = 960;
-const BYTES_PER_FRAME: usize = SAMPLES_PER_FRAME * std::mem::size_of::<i16>();
+const BYTES_PER_FRAME: usize = SAMPLES_PER_FRAME * CHANNELS as usize * std::mem::size_of::<i16>();
+const MAX_AUDIO_BITRATE: u64 = 510_000;
 
 pub struct LiveKitAudioPublisher {
     room: Room,
@@ -45,6 +46,9 @@ impl LiveKitAudioPublisher {
                 LocalTrack::Audio(track),
                 TrackPublishOptions {
                     source: TrackSource::Microphone,
+                    audio_encoding: Some(AudioEncoding {
+                        max_bitrate: MAX_AUDIO_BITRATE,
+                    }),
                     ..Default::default()
                 },
             )
@@ -71,7 +75,7 @@ impl LiveKitAudioPublisher {
                 "-f",
                 "s16le",
                 "-ac",
-                "1",
+                "2",
                 "-ar",
                 "48000",
                 "pipe:1",
