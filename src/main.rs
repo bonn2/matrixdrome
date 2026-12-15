@@ -466,6 +466,7 @@ async fn run() -> Result<()> {
                     continue;
                 };
                 let mut register_selection = false;
+                let mut help_output = false;
                 let result = match Command::parse(body, &prefix) {
                     Ok(Some(command)) => {
                         register_selection = matches!(
@@ -475,6 +476,7 @@ async fn run() -> Result<()> {
                                 | Command::Disco(_)
                                 | Command::Playlist(_)
                         );
+                        help_output = matches!(command, Command::Help);
                         match handle_command(
                             &command,
                             &subsonic,
@@ -531,6 +533,8 @@ async fn run() -> Result<()> {
                         None => {
                             if register_selection {
                                 format_selection_html(&result)
+                            } else if help_output {
+                                format_help_html(&prefix)
                             } else {
                                 format_reply_html(&result)
                             }
@@ -728,9 +732,7 @@ async fn handle_command(
                 Some(response)
             }
         }
-        Command::Help => Some(format!(
-            "Commands: {prefix}play <track search>, {prefix}next <track search>, {prefix}disco <artist>, {prefix}playlist <name>, {prefix}pick <number>, {prefix}queue, {prefix}clear, {prefix}shuffle, {prefix}skip, {prefix}stop, {prefix}autoplay, {prefix}playlists."
-        )),
+        Command::Help => Some(format_help_text(prefix)),
     };
 
     if matches!(command, Command::ToggleAutoplay) {
@@ -1564,6 +1566,71 @@ fn format_queued_html(header: &str, track: &Track, cover_mxc: Option<&str>) -> S
     }
 }
 
+/// The help command table: name, argument hint and one-line description in
+/// display order, shared by the plain-text and HTML help formatters.
+fn command_entries(prefix: &str) -> Vec<(String, &'static str, &'static str)> {
+    [
+        ("play", "<search>", "Search and queue a track"),
+        ("next", "<search>", "Search and queue a track next"),
+        ("playlist", "<name>", "Search and queue a playlist"),
+        ("disco", "<artist>", "Queue an artist's full discography"),
+        ("pick", "<number>", "Pick a track from a search"),
+        ("queue", "", "Show the current queue"),
+        ("clear", "", "Empty the queue"),
+        ("shuffle", "", "Randomize the queue"),
+        ("skip", "", "Skip the current track"),
+        ("stop", "", "Stop playback and clear the queue"),
+        ("autoplay", "", "Toggle autoplay when the queue empties"),
+        ("playlists", "", "List all playlists"),
+    ]
+    .into_iter()
+    .map(|(name, args, description)| (format!("{prefix}{name}"), args, description))
+    .collect()
+}
+
+/// Plain-text help body: emoji header plus one command per line with its
+/// argument hint and description, so the fallback text stays readable.
+fn format_help_text(prefix: &str) -> String {
+    let lines = command_entries(prefix)
+        .into_iter()
+        .map(|(command, args, description)| {
+            if args.is_empty() {
+                format!("{command} — {description}")
+            } else {
+                format!("{command} {args} — {description}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("📖 Commands:\n{lines}")
+}
+
+/// Embed-style help: bold emoji header above a scrollable table with one row
+/// per command — code-bold command cell beside its argument hint and
+/// description.
+fn format_help_html(prefix: &str) -> String {
+    let rows = command_entries(prefix)
+        .into_iter()
+        .map(|(command, args, description)| {
+            let command_cell = if args.is_empty() {
+                format!("<b>{}</b>", html_escape(&command))
+            } else {
+                format!("<b>{}</b> {}", html_escape(&command), html_escape(args))
+            };
+            format!(
+                "<tr><td><code>{}</code></td><td style=\"white-space:nowrap\">{}</td></tr>",
+                command_cell,
+                html_escape(description)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    format!(
+        "<b>📖 Commands:</b><br><div style=\"overflow-x:auto\"><table><tbody>{rows}</tbody></table></div>",
+        rows = rows
+    )
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
@@ -1575,10 +1642,11 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_now_playing_html, format_queued_html, format_reply_html, format_selection_html,
-        html_escape, index_for_reaction_key, parse_audio_max_bitrate_kbps, present_track_results,
-        queued_notice, reaction_key_for_index, selection_from_event, similar_playlists,
-        unique_exact_match, unique_name_match, MatrixEvent, PendingSelection, PlayerState,
+        format_help_html, format_help_text, format_now_playing_html, format_queued_html,
+        format_reply_html, format_selection_html, html_escape, index_for_reaction_key,
+        parse_audio_max_bitrate_kbps, present_track_results, queued_notice, reaction_key_for_index,
+        selection_from_event, similar_playlists, unique_exact_match, unique_name_match, MatrixEvent,
+        PendingSelection, PlayerState,
     };
     use matrixdrome::subsonic::{Playlist, Track};
     use serde_json::json;
@@ -1845,5 +1913,42 @@ mod tests {
         assert!(html.contains(
             "<td><img src=\"mxc://example.org/abc\" width=\"96\" height=\"96\" alt=\"Album cover\"></td><td style=\"white-space:nowrap\"><b>One</b><br>Alpha<br><em>Album</em></td>"
         ));
+    }
+
+    #[test]
+    fn help_text_lists_every_command_with_args_and_description() {
+        let text = format_help_text("!");
+        assert!(text.starts_with("📖 Commands:\n"));
+        for line in [
+            "!play <search> — Search and queue a track",
+            "!next <search> — Search and queue a track next",
+            "!playlist <name> — Search and queue a playlist",
+            "!disco <artist> — Queue an artist's full discography",
+            "!pick <number> — Pick a track from a search",
+            "!queue — Show the current queue",
+            "!clear — Empty the queue",
+            "!shuffle — Randomize the queue",
+            "!skip — Skip the current track",
+            "!stop — Stop playback and clear the queue",
+            "!autoplay — Toggle autoplay when the queue empties",
+            "!playlists — List all playlists",
+        ] {
+            assert!(text.lines().any(|actual| actual == line));
+        }
+        assert_eq!(text.lines().count(), 13);
+    }
+
+    #[test]
+    fn help_html_tables_commands_beside_descriptions() {
+        let html = format_help_html("!");
+        assert!(html.starts_with("<b>📖 Commands:</b>"));
+        assert!(html.contains(
+            "<tr><td><code><b>!play</b> &lt;search&gt;</code></td><td style=\"white-space:nowrap\">Search and queue a track</td></tr>"
+        ));
+        assert!(html.contains(
+            "<tr><td><code><b>!queue</b></code></td><td style=\"white-space:nowrap\">Show the current queue</td></tr>"
+        ));
+        assert!(html.contains("<div style=\"overflow-x:auto\"><table><tbody>"));
+        assert!(html.ends_with("</tbody></table></div>"));
     }
 }
