@@ -113,6 +113,7 @@ struct PlayerState {
     cover_cache: HashMap<String, String>,
     selection_announcements: HashMap<String, PendingSelection>,
     last_notice: Option<(Track, String)>,
+    queue_card: Option<QueueCard>,
 }
 
 #[derive(Clone)]
@@ -430,6 +431,26 @@ async fn run() -> Result<()> {
                     || event.event_type == "m.poll.response"
                     || event.event_type == "org.matrix.msc3381.poll.response"
                 {
+                    if let Some((target, direction)) = queue_arrow_direction(&event) {
+                        let is_card = {
+                            let state = player.lock().await;
+                            state
+                                .queue_card
+                                .as_ref()
+                                .is_some_and(|card| card.event_id == target)
+                        };
+                        if is_card {
+                            apply_queue_page_event(
+                                &target,
+                                direction,
+                                player.clone(),
+                                &client,
+                                &room_id,
+                            )
+                            .await;
+                            continue;
+                        }
+                    }
                     let Some((event_id, selection)) = selection_from_event(&event) else {
                         continue;
                     };
@@ -467,6 +488,7 @@ async fn run() -> Result<()> {
                 };
                 let mut register_selection = false;
                 let mut help_output = false;
+                let mut queue_output = false;
                 let result = match Command::parse(body, &prefix) {
                     Ok(Some(command)) => {
                         register_selection = matches!(
@@ -477,6 +499,7 @@ async fn run() -> Result<()> {
                                 | Command::Playlist(_)
                         );
                         help_output = matches!(command, Command::Help);
+                        queue_output = matches!(command, Command::Queue);
                         match handle_command(
                             &command,
                             &subsonic,
@@ -535,6 +558,19 @@ async fn run() -> Result<()> {
                                 format_selection_html(&result)
                             } else if help_output {
                                 format_help_html(&prefix)
+                            } else if queue_output {
+                                if state.queue.is_empty() && state.current.is_none() {
+                                    format_reply_html(&result)
+                                } else {
+                                    let tracks: Vec<Track> =
+                                        state.queue.iter().cloned().collect();
+                                    format_queue_html(
+                                        state.current.as_ref(),
+                                        &tracks,
+                                        1,
+                                        QUEUE_PAGE_SIZE,
+                                    )
+                                }
                             } else {
                                 format_reply_html(&result)
                             }
@@ -558,6 +594,23 @@ async fn run() -> Result<()> {
                     };
                     if let Some(pending) = pending {
                         seed_selection_reactions(&client, &room_id, &event_id, pending.len()).await;
+                    }
+                }
+                if queue_output {
+                    let arrow_keys = {
+                        let mut state = player.lock().await;
+                        let pages = page_count(state.queue.len(), QUEUE_PAGE_SIZE);
+                        if pages > 1 {
+                            state.queue_card =
+                                Some(QueueCard { event_id: event_id.clone(), page: 1 });
+                            queue_pagination_keys(pages)
+                        } else {
+                            state.queue_card = None;
+                            Vec::new()
+                        }
+                    };
+                    if !arrow_keys.is_empty() {
+                        seed_reactions(&client, &room_id, &event_id, &arrow_keys).await;
                     }
                 }
             }
@@ -617,30 +670,15 @@ async fn handle_command(
         Command::Queue => {
             let state = player.lock().await;
             if state.queue.is_empty() && state.current.is_none() {
-                Some("The queue is empty.".to_owned())
+                Some("📥 Queue:\nThe queue is empty.".to_owned())
             } else {
-                let mut lines = Vec::new();
-                if let Some(current) = &state.current {
-                    lines.push(format!("Now playing: {}", display_track(current)));
-                }
-                lines.extend(
-                    state
-                        .queue
-                        .iter()
-                        .take(10)
-                        .enumerate()
-                        .map(|(index, track)| format!("{}. {}", index + 1, display_track(track))),
-                );
-                let remaining = state.queue.len().saturating_sub(10);
-                let tracks = lines.join("\n");
-                if remaining > 0 {
-                    Some(format!(
-                        "Queue ({} tracks):\n{tracks}\n…and {remaining} more.",
-                        state.queue.len()
-                    ))
-                } else {
-                    Some(format!("Queue ({} tracks):\n{tracks}", state.queue.len()))
-                }
+                let tracks: Vec<Track> = state.queue.iter().cloned().collect();
+                Some(format_queue_text(
+                    state.current.as_ref(),
+                    &tracks,
+                    1,
+                    QUEUE_PAGE_SIZE,
+                ))
             }
         }
         Command::Clear => {
@@ -1244,20 +1282,88 @@ async fn apply_selection_event(
     }
 }
 
-async fn seed_selection_reactions(
+/// Page the live queue card in place: clamp the new page against the current
+/// queue, rebuild the body and HTML, edit the original message via m.replace,
+/// then hide the arrow that no longer moves and seed the one that does.
+async fn apply_queue_page_event(
+    event_id: &str,
+    direction: i64,
+    player: Arc<Mutex<PlayerState>>,
     matrix: &MatrixClient,
     room_id: &str,
-    event_id: &str,
-    option_count: usize,
-) {
-    let keys: Vec<&'static str> = (1..=option_count.min(10))
-        .filter_map(reaction_key_for_index)
-        .collect();
-    // Fire the requests in order without awaiting each one, then await the
-    // responses together: the room receives the reactions in key order while
-    // the round-trips overlap instead of running serially.
+) -> Option<()> {
+    let stored = {
+        let state = player.lock().await;
+        state
+            .queue_card
+            .as_ref()
+            .filter(|card| card.event_id == event_id)
+            .cloned()
+    }?;
+
+    let (body, html, pages, new_page, emptied) = {
+        let mut state = player.lock().await;
+        let current = state.current.clone();
+        let tracks: Vec<Track> = state.queue.iter().cloned().collect();
+        let total = tracks.len();
+        let pages = page_count(total, QUEUE_PAGE_SIZE);
+        let new_page = advance_page(stored.page, direction, pages);
+        let emptied = state.queue.is_empty() && state.current.is_none();
+        let body = if emptied {
+            "📥 Queue:\nThe queue is empty.".to_owned()
+        } else {
+            format_queue_text(current.as_ref(), &tracks, new_page, QUEUE_PAGE_SIZE)
+        };
+        let html = if emptied {
+            format_reply_html("📥 Queue:\nThe queue is empty.")
+        } else {
+            format_queue_html(current.as_ref(), &tracks, new_page, QUEUE_PAGE_SIZE)
+        };
+        (body, html, pages, new_page, emptied)
+    };
+
+    // Post the next page as a fresh message rather than editing in place: some
+    // Element builds render an m.replace edit as a broken standalone message,
+    // while a normal message always renders. The new card becomes the live one;
+    // arrows on older page messages are ignored because queue_card moves on.
+    let new_event_id = match matrix
+        .send_formatted_message(room_id, &body, Some(&html))
+        .await
+    {
+        Ok(new_event_id) => new_event_id,
+        Err(error) => {
+            eprintln!("failed to page the queue card in {room_id}: {error:#}");
+            return None;
+        }
+    };
+
+    {
+        let mut state = player.lock().await;
+        state.queue_card = if emptied {
+            None
+        } else {
+            Some(QueueCard {
+                event_id: new_event_id.clone(),
+                page: new_page,
+            })
+        };
+    }
+
+    if !emptied {
+        let keys = queue_pagination_keys(pages);
+        if !keys.is_empty() {
+            seed_reactions(matrix, room_id, &new_event_id, &keys).await;
+        }
+    }
+    Some(())
+}
+
+/// Fire reaction requests in order without awaiting each one, then await the
+/// responses together: the room receives the reactions in key order while the
+/// round-trips overlap instead of running serially.
+async fn seed_reactions(matrix: &MatrixClient, room_id: &str, event_id: &str, keys: &[&str]) {
     let mut responses = Vec::with_capacity(keys.len());
-    for key in &keys {
+    for key in keys {
         match matrix.add_reaction(room_id, event_id, key).await {
             Ok(response) => responses.push(Ok(response)),
             Err(error) => {
@@ -1275,6 +1381,18 @@ async fn seed_selection_reactions(
             eprintln!("failed to seed reaction {key} on {event_id}: {error:#}");
         }
     }
+}
+
+async fn seed_selection_reactions(
+    matrix: &MatrixClient,
+    room_id: &str,
+    event_id: &str,
+    option_count: usize,
+) {
+    let keys: Vec<&'static str> = (1..=option_count.min(10))
+        .filter_map(reaction_key_for_index)
+        .collect();
+    seed_reactions(matrix, room_id, event_id, &keys).await;
 }
 
 fn reaction_key_for_index(index: usize) -> Option<&'static str> {
@@ -1631,6 +1749,161 @@ fn format_help_html(prefix: &str) -> String {
     )
 }
 
+/// How many queued tracks appear per pagination page of the queue card.
+const QUEUE_PAGE_SIZE: usize = 10;
+
+/// The live queue card posted by `!queue`: the event the card lives on and the
+/// page currently shown, so ◀️/▶️ reactions can page it in place.
+#[derive(Clone)]
+struct QueueCard {
+    event_id: String,
+    page: usize,
+}
+
+/// Number of pagination pages for `total` tracks, never zero.
+fn page_count(total: usize, page_size: usize) -> usize {
+    if total == 0 {
+        1
+    } else {
+        (total + page_size - 1) / page_size
+    }
+}
+
+/// Move `page` by `delta` within `1..=pages`, clamping at the edges.
+fn advance_page(page: usize, delta: i64, pages: usize) -> usize {
+    let pages = pages.max(1);
+    let next = (page as i64 + delta).clamp(1, pages as i64);
+    next as usize
+}
+
+/// The pagination arrows seeded on a queue card: both arrows whenever the
+/// queue spans more than one page, none otherwise. Edge presses clamp, so the
+/// arrows stay visible rather than being added and removed per page.
+fn queue_pagination_keys(pages: usize) -> Vec<&'static str> {
+    if pages > 1 {
+        vec!["◀️", "▶️"]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Pull the target event id and direction out of a ◀️/▶️ reaction, if any.
+fn queue_arrow_direction(event: &MatrixEvent) -> Option<(String, i64)> {
+    if event.event_type != "m.reaction" {
+        return None;
+    }
+    let relates = event.content.get("m.relates_to")?;
+    let event_id = relates.get("event_id").and_then(Value::as_str)?;
+    let key = relates.get("key").and_then(Value::as_str)?;
+    let direction = match key {
+        "◀️" => -1,
+        "▶️" => 1,
+        _ => return None,
+    };
+    Some((event_id.to_owned(), direction))
+}
+
+/// Format a track duration as m:ss, or h:mm:ss once it passes an hour.
+fn format_duration(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let secs = seconds % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes}:{secs:02}")
+    }
+}
+
+/// Total playback time of every queued track, in seconds.
+fn queue_runtime(tracks: &[Track]) -> u64 {
+    tracks.iter().map(|track| track.duration_seconds).sum()
+}
+
+/// Plain-text queue body: emoji header with track count and full-queue runtime,
+/// optional now-playing line, the numbered page slice, and a page footer when
+/// the queue spans pages.
+fn format_queue_text(
+    current: Option<&Track>,
+    tracks: &[Track],
+    page: usize,
+    page_size: usize,
+) -> String {
+    let total = tracks.len();
+    let pages = page_count(total, page_size);
+    let page = page.clamp(1, pages);
+    let start = (page - 1) * page_size;
+    let runtime = queue_runtime(tracks);
+    let mut lines =
+        vec![format!("📥 Queue ({total} tracks · runtime {}):", format_duration(runtime))];
+    if let Some(current) = current {
+        lines.push(format!("Now playing: {}", display_track(current)));
+    }
+    lines.extend(
+        tracks[start.min(total)..(start + page_size).min(total)]
+            .iter()
+            .enumerate()
+            .map(|(index, track)| format!("{}. {}", start + index + 1, display_track(track))),
+    );
+    if pages > 1 {
+        lines.push(format!("Page {page}/{pages}"));
+    }
+    lines.join("\n")
+}
+
+/// Embed-style queue card: bold emoji header with track count and full-queue
+/// runtime, optional now-playing line, a scrollable nowrap table of
+/// position/song/artist/album/duration rows for the current page, and a page
+/// footer when the queue spans pages.
+fn format_queue_html(
+    current: Option<&Track>,
+    tracks: &[Track],
+    page: usize,
+    page_size: usize,
+) -> String {
+    let total = tracks.len();
+    let pages = page_count(total, page_size);
+    let page = page.clamp(1, pages);
+    let start = (page - 1) * page_size;
+    let runtime = queue_runtime(tracks);
+    let header = format!(
+        "<b>📥 Queue ({total} tracks · runtime {}):</b>",
+        format_duration(runtime)
+    );
+    let mut html = header;
+    if let Some(current) = current {
+        html.push_str("<br>");
+        html.push_str(&format!(
+            "<b>🎵 Now playing:</b> {} — <i>{}</i>",
+            html_escape(&current.artist),
+            html_escape(&current.title)
+        ));
+    }
+    let rows: Vec<String> = tracks[start.min(total)..(start + page_size).min(total)]
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            let position = start + index + 1;
+            format!(
+                "<tr><td style=\"white-space:nowrap\">{position}</td><td style=\"white-space:nowrap\">{}</td><td style=\"white-space:nowrap\">{}</td><td style=\"white-space:nowrap\">{}</td><td style=\"white-space:nowrap\">{}</td></tr>",
+                html_escape(&track.title),
+                html_escape(&track.artist),
+                html_escape(&track.album),
+                html_escape(&format_duration(track.duration_seconds))
+            )
+        })
+        .collect();
+    html.push_str("<br>");
+    html.push_str(&format!(
+        "<div style=\"overflow-x:auto\"><table><tbody>{rows}</tbody></table></div>",
+        rows = rows.join("")
+    ));
+    if pages > 1 {
+        html.push_str(&format!("Page {page}/{pages}"));
+    }
+    html
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
@@ -1642,11 +1915,13 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_help_html, format_help_text, format_now_playing_html, format_queued_html,
-        format_reply_html, format_selection_html, html_escape, index_for_reaction_key,
-        parse_audio_max_bitrate_kbps, present_track_results, queued_notice, reaction_key_for_index,
-        selection_from_event, similar_playlists, unique_exact_match, unique_name_match, MatrixEvent,
-        PendingSelection, PlayerState,
+        QUEUE_PAGE_SIZE, advance_page, format_duration, format_help_html, format_help_text,
+        format_now_playing_html, format_queue_html, format_queue_text, format_queued_html,
+        format_reply_html, format_selection_html, html_escape, index_for_reaction_key, page_count,
+        parse_audio_max_bitrate_kbps, present_track_results, queued_notice, queue_arrow_direction,
+        queue_pagination_keys, queue_runtime, reaction_key_for_index, selection_from_event,
+        similar_playlists, unique_exact_match, unique_name_match, MatrixEvent, PendingSelection,
+        PlayerState,
     };
     use matrixdrome::subsonic::{Playlist, Track};
     use serde_json::json;
@@ -1913,6 +2188,115 @@ mod tests {
         assert!(html.contains(
             "<td><img src=\"mxc://example.org/abc\" width=\"96\" height=\"96\" alt=\"Album cover\"></td><td style=\"white-space:nowrap\"><b>One</b><br>Alpha<br><em>Album</em></td>"
         ));
+    }
+
+    #[test]
+    fn queue_html_renders_a_scrollable_table_with_duration_column() {
+        let tracks = vec![track("t1", "Alpha", "One")];
+        let html = format_queue_html(None, &tracks, 1, QUEUE_PAGE_SIZE);
+        assert!(html.starts_with("<b>📥 Queue (1 tracks · runtime 3:00):</b>"));
+        assert!(html.contains(
+            "<div style=\"overflow-x:auto\"><table><tbody><tr><td style=\"white-space:nowrap\">1</td><td style=\"white-space:nowrap\">One</td><td style=\"white-space:nowrap\">Alpha</td><td style=\"white-space:nowrap\">Album</td><td style=\"white-space:nowrap\">3:00</td></tr></tbody></table></div>"
+        ));
+        assert!(!html.contains("Page "));
+        assert!(!html.contains("Now playing"));
+    }
+
+    #[test]
+    fn queue_html_includes_the_now_playing_line_when_a_track_is_current() {
+        let current = track("t0", "Zero", "Now");
+        let tracks = vec![track("t1", "Alpha", "One")];
+        let html = format_queue_html(Some(&current), &tracks, 1, QUEUE_PAGE_SIZE);
+        assert!(html.contains("<b>🎵 Now playing:</b> Zero — <i>Now</i>"));
+    }
+
+    #[test]
+    fn queue_html_pages_beyond_ten_with_a_page_footer() {
+        let tracks: Vec<Track> = (0..12)
+            .map(|index| track(&format!("t{index}"), "Alpha", "One"))
+            .collect();
+        let first = format_queue_html(None, &tracks, 1, QUEUE_PAGE_SIZE);
+        assert!(first.contains("<td style=\"white-space:nowrap\">1</td>"));
+        assert!(first.contains("<td style=\"white-space:nowrap\">10</td>"));
+        assert!(!first.contains("<td style=\"white-space:nowrap\">11</td>"));
+        assert!(first.contains("</tbody></table></div>Page 1/2"));
+        assert!(!first.contains("React"));
+        let second = format_queue_html(None, &tracks, 2, QUEUE_PAGE_SIZE);
+        assert!(second.contains("<td style=\"white-space:nowrap\">11</td>"));
+        assert!(second.contains("<td style=\"white-space:nowrap\">12</td>"));
+        assert!(second.contains("Page 2/2"));
+    }
+
+    #[test]
+    fn queue_text_pages_beyond_ten_with_a_page_footer() {
+        let tracks: Vec<Track> = (0..12)
+            .map(|index| track(&format!("t{index}"), "Alpha", "One"))
+            .collect();
+        let text = format_queue_text(None, &tracks, 1, QUEUE_PAGE_SIZE);
+        assert!(text.starts_with("📥 Queue (12 tracks · runtime 36:00):\n"));
+        assert!(text.contains("1. Alpha — One"));
+        assert!(text.contains("Page 1/2"));
+        assert!(!text.contains("React"));
+    }
+
+    #[test]
+    fn queue_runtime_sums_every_queued_track_duration() {
+        let tracks: Vec<Track> = (0..3).map(|index| track(&format!("t{index}"), "A", "B")).collect();
+        assert_eq!(queue_runtime(&tracks), 540);
+        assert_eq!(queue_runtime(&[]), 0);
+    }
+
+    #[test]
+    fn page_count_rounds_up_and_never_zero() {
+        assert_eq!(page_count(0, QUEUE_PAGE_SIZE), 1);
+        assert_eq!(page_count(10, QUEUE_PAGE_SIZE), 1);
+        assert_eq!(page_count(11, QUEUE_PAGE_SIZE), 2);
+        assert_eq!(page_count(25, QUEUE_PAGE_SIZE), 3);
+    }
+
+    #[test]
+    fn advance_page_clamps_at_the_edges() {
+        assert_eq!(advance_page(1, -1, 3), 1);
+        assert_eq!(advance_page(1, 1, 3), 2);
+        assert_eq!(advance_page(3, 1, 3), 3);
+        assert_eq!(advance_page(3, -1, 3), 2);
+        assert_eq!(advance_page(2, 1, 3), 3);
+    }
+
+    #[test]
+    fn queue_pagination_keys_seed_both_arrows_only_for_multi_page_queues() {
+        assert!(queue_pagination_keys(1).is_empty());
+        assert_eq!(queue_pagination_keys(2), vec!["◀️", "▶️"]);
+        assert_eq!(queue_pagination_keys(5), vec!["◀️", "▶️"]);
+    }
+
+    #[test]
+    fn format_duration_switches_to_hours_past_an_hour() {
+        assert_eq!(format_duration(0), "0:00");
+        assert_eq!(format_duration(180), "3:00");
+        assert_eq!(format_duration(3661), "1:01:01");
+    }
+
+    #[test]
+    fn queue_arrow_direction_reads_the_reaction_keys() {
+        let back = MatrixEvent {
+            event_type: "m.reaction".to_owned(),
+            sender: "@user:example.org".to_owned(),
+            content: json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": "$abc", "key": "◀️"}}),
+        };
+        assert_eq!(queue_arrow_direction(&back), Some(("$abc".to_owned(), -1)));
+        let forward = MatrixEvent {
+            event_type: "m.reaction".to_owned(),
+            sender: "@user:example.org".to_owned(),
+            content: json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": "$abc", "key": "▶️"}}),
+        };
+        assert_eq!(queue_arrow_direction(&forward), Some(("$abc".to_owned(), 1)));
+        let other = MatrixEvent {
+            event_type: "m.reaction".to_owned(),
+            sender: "@user:example.org".to_owned(),
+            content: json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": "$abc", "key": "👍"}}),
+        };
+        assert_eq!(queue_arrow_direction(&other), None);
     }
 
     #[test]
