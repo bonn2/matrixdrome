@@ -108,8 +108,9 @@ struct PlayerState {
     pending_selection: Option<PendingSelection>,
     autoplay: bool,
     worker_running: bool,
-    current: Option<String>,
+    current: Option<Track>,
     cancellation: Option<CancellationToken>,
+    cover_cache: HashMap<String, String>,
 }
 
 enum PendingSelection {
@@ -209,7 +210,12 @@ impl MatrixClient {
             .context("invalid Matrix sync response")
     }
 
-    async fn send_message(&self, room_id: &str, body: &str) -> Result<()> {
+    async fn send_formatted_message(
+        &self,
+        room_id: &str,
+        body: &str,
+        html: Option<&str>,
+    ) -> Result<()> {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .context("system clock is before UNIX epoch")?
@@ -218,6 +224,11 @@ impl MatrixClient {
             "matrixdrome-{timestamp}-{}",
             TRANSACTION_COUNTER.fetch_add(1, Ordering::Relaxed)
         );
+        let mut content = json!({"msgtype": "m.text", "body": body});
+        if let Some(html) = html {
+            content["format"] = json!("org.matrix.custom.html");
+            content["formatted_body"] = json!(html);
+        }
         self.http
             .put(self.endpoint(&[
                 "_matrix",
@@ -230,13 +241,37 @@ impl MatrixClient {
                 &transaction_id,
             ])?)
             .bearer_auth(&self.access_token)
-            .json(&json!({"msgtype": "m.text", "body": body}))
+            .json(&content)
             .send()
             .await
             .context("failed to send Matrix reply")?
             .error_for_status()
             .context("Matrix rejected the bot reply")?;
         Ok(())
+    }
+
+    async fn upload_media(&self, bytes: &[u8], content_type: &str, filename: &str) -> Result<String> {
+        let mut url = self.endpoint(&["_matrix", "media", "v3", "upload"])?;
+        url.query_pairs_mut().append_pair("filename", filename);
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(&self.access_token)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .context("Matrix media upload request failed")?
+            .error_for_status()
+            .context("Matrix rejected the media upload")?
+            .json::<Value>()
+            .await
+            .context("invalid Matrix media upload response")?;
+        response
+            .get("content_uri")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .context("Matrix media upload response is missing content_uri")
     }
 }
 
@@ -369,7 +404,10 @@ async fn run() -> Result<()> {
                     }
                 };
 
-                client.send_message(&room_id, &result).await?;
+                let html = format_reply_html(&result);
+                client
+                    .send_formatted_message(&room_id, &result, Some(&html))
+                    .await?;
             }
         }
     }
@@ -428,7 +466,7 @@ async fn handle_command(
             } else {
                 let mut lines = Vec::new();
                 if let Some(current) = &state.current {
-                    lines.push(format!("Now playing: {current}"));
+                    lines.push(format!("Now playing: {}", display_track(current)));
                 }
                 lines.extend(
                     state
@@ -467,7 +505,7 @@ async fn handle_command(
                 if let Some(cancellation) = &state.cancellation {
                     cancellation.cancel();
                 }
-                format!("Skipped {current}.")
+                format!("Skipped {}.", display_track(current))
             } else {
                 match state.queue.pop_front() {
                     Some(track) => format!("Removed {} from the queue.", display_track(&track)),
@@ -688,8 +726,10 @@ async fn start_player_if_needed(
                 state.current = None;
                 state.cancellation = None;
                 drop(state);
+                let message = format!("Playback failed: {error}");
+                let html = format_reply_html(&message);
                 if let Err(send_error) = matrix
-                    .send_message(&room_id, &format!("Playback failed: {error}"))
+                    .send_formatted_message(&room_id, &message, Some(&html))
                     .await
                 {
                     eprintln!("failed to report playback error in {room_id}: {send_error:#}");
@@ -829,11 +869,19 @@ async fn playback_loop(
                 state.queue.push_front(track);
                 return Ok(());
             }
-            state.current = Some(title.clone());
+            state.current = Some(track.clone());
             state.cancellation = Some(cancellation.clone());
         }
+        let cover_mxc = {
+            let mut state = player.lock().await;
+            match cover_mxc_for_track(subsonic, matrix, &mut state.cover_cache, &track).await {
+                Some(uri) => Some(uri),
+                None => fallback_cover_mxc(matrix, &mut state.cover_cache).await,
+            }
+        };
+        let html = format_now_playing_html(&track, cover_mxc.as_deref());
         if let Err(error) = matrix
-            .send_message(room_id, &format!("Now playing: {title}"))
+            .send_formatted_message(room_id, &format!("Now playing: {title}"), Some(&html))
             .await
         {
             let mut state = player.lock().await;
@@ -884,6 +932,116 @@ async fn playback_loop(
 
 fn display_track(track: &Track) -> String {
     format!("{} — {}", track.artist, track.title)
+}
+
+fn html_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+fn format_now_playing_html(track: &Track, cover_mxc: Option<&str>) -> String {
+    let artist = html_escape(&track.artist);
+    let title = html_escape(&track.title);
+    let album = html_escape(&track.album);
+    let details = format!("<b>{artist}</b><br><i>{title}</i><br><em>{album}</em>");
+    match cover_mxc {
+        Some(uri) => format!(
+            r#"<b>🎵 Now playing</b><br><table><tr><td><img src="{uri}" width="96" height="96" alt="Album cover"></td><td>{details}</td></tr></table>"#
+        ),
+        None => format!("<b>🎵 Now playing</b><br>{details}"),
+    }
+}
+
+fn format_reply_html(body: &str) -> String {
+    let mut lines = body.lines();
+    let Some(first) = lines.next() else {
+        return html_escape(body);
+    };
+    let header = if first.ends_with(':') {
+        format!("<b>{}</b>", html_escape(first))
+    } else {
+        html_escape(first)
+    };
+    let rest = lines.map(html_escape).collect::<Vec<_>>().join("<br>");
+    if rest.is_empty() {
+        header
+    } else {
+        format!("{header}<br>{rest}")
+    }
+}
+
+async fn cover_mxc_for_track(
+    subsonic: &SubsonicClient,
+    matrix: &MatrixClient,
+    cache: &mut HashMap<String, String>,
+    track: &Track,
+) -> Option<String> {
+    let Some(cover_id) = track.cover_art.as_deref() else {
+        eprintln!(
+            "no coverArt id on track '{}' — using fallback art for the announcement",
+            track.title
+        );
+        return None;
+    };
+    if let Some(uri) = cache.get(cover_id) {
+        return Some(uri.clone());
+    }
+    let bytes = match subsonic.cover_art_bytes(cover_id, 300).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("cover art fetch failed for {cover_id}: {error:#}");
+            return None;
+        }
+    };
+    let content_type = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else {
+        "image/jpeg"
+    };
+    let uri = match matrix.upload_media(&bytes, content_type, "cover.jpg").await {
+        Ok(uri) => uri,
+        Err(error) => {
+            eprintln!("cover art upload failed for {cover_id}: {error:#}");
+            return None;
+        }
+    };
+    eprintln!("uploaded cover art {cover_id} as {uri}");
+    cache.insert(cover_id.to_owned(), uri.clone());
+    Some(uri)
+}
+
+const FALLBACK_COVER_PNG: &[u8] = include_bytes!("../assets/no-cover-art.png");
+const FALLBACK_COVER_CACHE_KEY: &str = "\u{0}fallback-cover";
+
+async fn fallback_cover_mxc(
+    matrix: &MatrixClient,
+    cache: &mut HashMap<String, String>,
+) -> Option<String> {
+    if let Some(uri) = cache.get(FALLBACK_COVER_CACHE_KEY) {
+        return Some(uri.clone());
+    }
+    let content_type = if FALLBACK_COVER_PNG.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else {
+        "image/jpeg"
+    };
+    let uri = matrix
+        .upload_media(FALLBACK_COVER_PNG, content_type, "no-cover-art.png")
+        .await
+        .ok()?;
+    eprintln!("using the bundled disc icon as filler cover art: {uri}");
+    cache.insert(FALLBACK_COVER_CACHE_KEY.to_owned(), uri.clone());
+    Some(uri)
 }
 
 fn unique_exact_match(query: &str, tracks: &[Track]) -> Option<usize> {
@@ -1013,7 +1171,8 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_audio_max_bitrate_kbps, similar_playlists, unique_exact_match, unique_name_match,
+        format_now_playing_html, format_reply_html, html_escape, parse_audio_max_bitrate_kbps,
+        similar_playlists, unique_exact_match, unique_name_match,
     };
     use matrixdrome::subsonic::{Playlist, Track};
 
@@ -1024,6 +1183,7 @@ mod tests {
             artist: artist.to_owned(),
             album: "Album".to_owned(),
             duration_seconds: 180,
+            cover_art: None,
         }
     }
 
@@ -1095,5 +1255,55 @@ mod tests {
         assert!(parse_audio_max_bitrate_kbps(Some("high")).is_err());
         assert!(parse_audio_max_bitrate_kbps(Some("511")).is_err());
         assert!(parse_audio_max_bitrate_kbps(Some("5")).is_err());
+    }
+
+    #[test]
+    fn escapes_html_special_characters() {
+        assert_eq!(
+            html_escape(r#"A & B <c> "d" e'"#),
+            "A &amp; B &lt;c&gt; &quot;d&quot; e&#39;"
+        );
+    }
+
+    #[test]
+    fn builds_an_embed_style_now_playing_message() {
+        let track = track("1", "Kerrin Connolly", "Fly in My Room");
+        let html = format_now_playing_html(&track, None);
+        assert!(html.starts_with("<b>🎵 Now playing</b>"));
+        assert!(html.contains("<b>Kerrin Connolly</b><br><i>Fly in My Room</i>"));
+        assert!(!html.contains("<img"));
+        assert!(!html.contains("<table"));
+        assert!(!html.contains("<blockquote"));
+
+        let with_cover = format_now_playing_html(&track, Some("mxc://example.org/abc"));
+        assert!(with_cover.contains("<table>"));
+        let header_position = with_cover
+            .find("Now playing")
+            .expect("now playing header present");
+        let table_position = with_cover.find("<table>").expect("table present");
+        assert!(header_position < table_position);
+        let image_position = with_cover.find("<img").expect("cover image present");
+        assert!(image_position > table_position);
+        assert!(with_cover.contains(r#"<img src="mxc://example.org/abc" width="96" height="96""#));
+        assert!(!with_cover.contains("<blockquote"));
+    }
+
+    #[test]
+    fn escapes_metadata_in_now_playing_html() {
+        let track = track("1", "Artist & Co", "<b>Song</b>");
+        let html = format_now_playing_html(&track, None);
+        assert!(html.contains("Artist &amp; Co"));
+        assert!(html.contains("&lt;b&gt;Song&lt;/b&gt;"));
+    }
+
+    #[test]
+    fn wraps_replies_with_bold_headers_and_line_breaks() {
+        let html = format_reply_html("Search results:\n1. A — B (C)");
+        assert!(html.starts_with("<b>Search results:</b><br>"));
+        assert!(html.contains("1. A — B (C)"));
+        assert!(!html.contains("<blockquote"));
+
+        let single = format_reply_html("Cleared 3 queued tracks.");
+        assert_eq!(single, "Cleared 3 queued tracks.");
     }
 }
