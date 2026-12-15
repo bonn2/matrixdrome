@@ -111,8 +111,11 @@ struct PlayerState {
     current: Option<Track>,
     cancellation: Option<CancellationToken>,
     cover_cache: HashMap<String, String>,
+    selection_announcements: HashMap<String, PendingSelection>,
+    last_notice: Option<(Track, String)>,
 }
 
+#[derive(Clone)]
 enum PendingSelection {
     Tracks { tracks: Vec<Track>, add_next: bool },
     Artists(Vec<Artist>),
@@ -210,12 +213,27 @@ impl MatrixClient {
             .context("invalid Matrix sync response")
     }
 
-    async fn send_formatted_message(
+    async fn send_event(
         &self,
         room_id: &str,
-        body: &str,
-        html: Option<&str>,
-    ) -> Result<()> {
+        event_type: &str,
+        content: &Value,
+    ) -> Result<String> {
+        let response = self
+            .send_event_request(room_id, event_type, content)
+            .await?;
+        Self::event_id_from_response(response).await
+    }
+
+    /// Builds and fires the send request without awaiting the response, so
+    /// callers can pipeline several events and await them later while keeping
+    /// the request order (and therefore the event order in the room).
+    async fn send_event_request(
+        &self,
+        room_id: &str,
+        event_type: &str,
+        content: &Value,
+    ) -> Result<reqwest::Response> {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .context("system clock is before UNIX epoch")?
@@ -224,12 +242,8 @@ impl MatrixClient {
             "matrixdrome-{timestamp}-{}",
             TRANSACTION_COUNTER.fetch_add(1, Ordering::Relaxed)
         );
-        let mut content = json!({"msgtype": "m.text", "body": body});
-        if let Some(html) = html {
-            content["format"] = json!("org.matrix.custom.html");
-            content["formatted_body"] = json!(html);
-        }
-        self.http
+        let response = self
+            .http
             .put(self.endpoint(&[
                 "_matrix",
                 "client",
@@ -237,17 +251,63 @@ impl MatrixClient {
                 "rooms",
                 room_id,
                 "send",
-                "m.room.message",
+                event_type,
                 &transaction_id,
             ])?)
             .bearer_auth(&self.access_token)
-            .json(&content)
+            .json(content)
             .send()
             .await
-            .context("failed to send Matrix reply")?
+            .context("failed to send Matrix event")?;
+        Ok(response)
+    }
+
+    async fn event_id_from_response(response: reqwest::Response) -> Result<String> {
+        let response = response
             .error_for_status()
-            .context("Matrix rejected the bot reply")?;
-        Ok(())
+            .context("Matrix rejected the bot event")?
+            .json::<Value>()
+            .await
+            .context("invalid Matrix send response")?;
+        response
+            .get("event_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .context("Matrix send response is missing event_id")
+    }
+
+    async fn send_formatted_message(
+        &self,
+        room_id: &str,
+        body: &str,
+        html: Option<&str>,
+    ) -> Result<String> {
+        let mut content = json!({"msgtype": "m.text", "body": body});
+        if let Some(html) = html {
+            content["format"] = json!("org.matrix.custom.html");
+            content["formatted_body"] = json!(html);
+        }
+        self.send_event(room_id, "m.room.message", &content).await
+    }
+
+    async fn add_reaction(
+        &self,
+        room_id: &str,
+        target_event_id: &str,
+        key: &str,
+    ) -> Result<reqwest::Response> {
+        self.send_event_request(
+            room_id,
+            "m.reaction",
+            &json!({
+                "m.relates_to": {
+                    "rel_type": "m.annotation",
+                    "event_id": target_event_id,
+                    "key": key,
+                }
+            }),
+        )
+        .await
     }
 
     async fn upload_media(&self, bytes: &[u8], content_type: &str, filename: &str) -> Result<String> {
@@ -362,15 +422,59 @@ async fn run() -> Result<()> {
                 .clone();
 
             for event in room.timeline.events {
-                if event.event_type != "m.room.message" || event.sender == client.user_id {
+                if event.sender == client.user_id {
+                    continue;
+                }
+
+                if event.event_type == "m.reaction"
+                    || event.event_type == "m.poll.response"
+                    || event.event_type == "org.matrix.msc3381.poll.response"
+                {
+                    let Some((event_id, selection)) = selection_from_event(&event) else {
+                        continue;
+                    };
+                    let Some(start_player) = apply_selection_event(
+                        &event_id,
+                        selection,
+                        player.clone(),
+                        &subsonic,
+                        &client,
+                        &room_id,
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    if start_player {
+                        start_player_if_needed(
+                            room_id.clone(),
+                            player.clone(),
+                            client.clone(),
+                            subsonic.clone(),
+                            playback_config.clone(),
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+
+                if event.event_type != "m.room.message" {
                     continue;
                 }
 
                 let Some(body) = event.content.get("body").and_then(Value::as_str) else {
                     continue;
                 };
+                let mut register_selection = false;
                 let result = match Command::parse(body, &prefix) {
                     Ok(Some(command)) => {
+                        register_selection = matches!(
+                            command,
+                            Command::Play(_)
+                                | Command::Next(_)
+                                | Command::Disco(_)
+                                | Command::Playlist(_)
+                        );
                         match handle_command(
                             &command,
                             &subsonic,
@@ -385,29 +489,73 @@ async fn run() -> Result<()> {
                             Ok(response) => response,
                             Err(error) => {
                                 eprintln!("command failed: {error:#}");
-                                format!("Command failed: {error}")
+                                Some(format!("Command failed: {error}"))
                             }
                         }
                     }
                     Ok(None) => continue,
                     Err(ParseError::MissingArgument(name)) => {
-                        format!("Usage: {prefix}{name} <search>")
+                        Some(format!("Usage: {prefix}{name} <search>"))
                     }
                     Err(ParseError::InvalidArgument("pick")) => {
-                        format!("Usage: {prefix}pick <positive result number>")
+                        Some(format!("Usage: {prefix}pick <positive result number>"))
                     }
                     Err(ParseError::InvalidArgument(name)) => {
-                        format!("Invalid argument for {prefix}{name}.")
+                        Some(format!("Invalid argument for {prefix}{name}."))
                     }
                     Err(ParseError::Unknown(_)) | Err(ParseError::Empty) => {
-                        format!("Unknown command. Use {prefix}help.")
+                        Some(format!("Unknown command. Use {prefix}help."))
                     }
                 };
 
-                let html = format_reply_html(&result);
-                client
+                let Some(result) = result else {
+                    continue;
+                };
+                let html = {
+                    let mut state = player.lock().await;
+                    match state.last_notice.take() {
+                        Some((track, header)) => {
+                            let cover = match cover_mxc_for_track(
+                                &subsonic,
+                                &client,
+                                &mut state.cover_cache,
+                                &track,
+                            )
+                            .await
+                            {
+                                Some(uri) => Some(uri),
+                                None => fallback_cover_mxc(&client, &mut state.cover_cache).await,
+                            };
+                            format_queued_html(&header, &track, cover.as_deref())
+                        }
+                        None => {
+                            if register_selection {
+                                format_selection_html(&result)
+                            } else {
+                                format_reply_html(&result)
+                            }
+                        }
+                    }
+                };
+                let event_id = client
                     .send_formatted_message(&room_id, &result, Some(&html))
                     .await?;
+                if register_selection {
+                    let pending = {
+                        let mut state = player.lock().await;
+                        let pending = state.pending_selection.clone();
+                        if pending.is_some() {
+                            state.selection_announcements.clear();
+                            state
+                                .selection_announcements
+                                .insert(event_id.clone(), pending.clone().unwrap());
+                        }
+                        pending
+                    };
+                    if let Some(pending) = pending {
+                        seed_selection_reactions(&client, &room_id, &event_id, pending.len()).await;
+                    }
+                }
             }
         }
     }
@@ -421,7 +569,7 @@ async fn handle_command(
     room_id: &str,
     matrix: &MatrixClient,
     playback: &PlaybackConfig,
-) -> Result<String> {
+) -> Result<Option<String>> {
     let mut should_start_player = false;
     let response = match command {
         Command::Play(query) | Command::Next(query) => {
@@ -430,13 +578,13 @@ async fn handle_command(
             let (response, start_player) =
                 present_track_results(&player, query, results, prefix, add_next).await;
             should_start_player = start_player;
-            response
+            Some(response)
         }
         Command::Pick(selection) => {
             let (response, start_player) =
                 pick_result(*selection, &player, subsonic, prefix).await?;
             should_start_player = start_player;
-            response
+            Some(response)
         }
         Command::Disco(artist) => {
             let artists = subsonic.search_artists(artist).await?;
@@ -447,22 +595,25 @@ async fn handle_command(
                 let artist = &artists[index];
                 let tracks = subsonic.artist_discography(artist).await?;
                 let count = tracks.len();
-                player.lock().await.queue.extend(tracks);
+                let mut state = player.lock().await;
+                state.queue.extend(tracks);
+                state.pending_selection = None;
                 should_start_player = true;
-                format!("Queued {count} tracks from {}.", artist.name)
+                Some(format!("Queued {count} tracks from {}.", artist.name))
             } else if artists.is_empty() {
                 player.lock().await.pending_selection = None;
-                format!("No similar artists found for '{artist}'.")
+                Some(format!("No similar artists found for '{artist}'."))
             } else {
                 let response = format_artist_results(&artists, prefix);
-                player.lock().await.pending_selection = Some(PendingSelection::Artists(artists));
-                response
+                player.lock().await.pending_selection =
+                    Some(PendingSelection::Artists(artists));
+                Some(response)
             }
         }
         Command::Queue => {
             let state = player.lock().await;
             if state.queue.is_empty() && state.current.is_none() {
-                "The queue is empty.".to_owned()
+                Some("The queue is empty.".to_owned())
             } else {
                 let mut lines = Vec::new();
                 if let Some(current) = &state.current {
@@ -479,12 +630,12 @@ async fn handle_command(
                 let remaining = state.queue.len().saturating_sub(10);
                 let tracks = lines.join("\n");
                 if remaining > 0 {
-                    format!(
+                    Some(format!(
                         "Queue ({} tracks):\n{tracks}\n…and {remaining} more.",
                         state.queue.len()
-                    )
+                    ))
                 } else {
-                    format!("Queue ({} tracks):\n{tracks}", state.queue.len())
+                    Some(format!("Queue ({} tracks):\n{tracks}", state.queue.len()))
                 }
             }
         }
@@ -492,12 +643,12 @@ async fn handle_command(
             let mut state = player.lock().await;
             let cleared = state.queue.len();
             state.queue.clear();
-            format!("Cleared {cleared} queued tracks.")
+            Some(format!("Cleared {cleared} queued tracks."))
         }
         Command::Shuffle => {
             let mut state = player.lock().await;
             state.queue.make_contiguous().shuffle(&mut rand::rng());
-            format!("Shuffled {} queued tracks.", state.queue.len())
+            Some(format!("Shuffled {} queued tracks.", state.queue.len()))
         }
         Command::Skip => {
             let mut state = player.lock().await;
@@ -505,11 +656,13 @@ async fn handle_command(
                 if let Some(cancellation) = &state.cancellation {
                     cancellation.cancel();
                 }
-                format!("Skipped {}.", display_track(current))
+                Some(format!("Skipped {}.", display_track(current)))
             } else {
                 match state.queue.pop_front() {
-                    Some(track) => format!("Removed {} from the queue.", display_track(&track)),
-                    None => "The queue is empty.".to_owned(),
+                    Some(track) => {
+                        Some(format!("Removed {} from the queue.", display_track(&track)))
+                    }
+                    None => Some("The queue is empty.".to_owned()),
                 }
             }
         }
@@ -521,31 +674,31 @@ async fn handle_command(
             if let Some(cancellation) = &state.cancellation {
                 cancellation.cancel();
             }
-            format!("Stopped playback and cleared {stopped} queued tracks.")
+            Some(format!("Stopped playback and cleared {stopped} queued tracks."))
         }
         Command::ToggleAutoplay => {
             let mut state = player.lock().await;
             state.autoplay = !state.autoplay;
-            format!(
+            Some(format!(
                 "Autoplay {}.",
                 if state.autoplay {
                     "enabled"
                 } else {
                     "disabled"
                 }
-            )
+            ))
         }
         Command::Playlists => {
             let playlists = subsonic.playlists().await?;
             if playlists.is_empty() {
-                "No playlists found.".to_owned()
+                Some("No playlists found.".to_owned())
             } else {
                 let list = playlists
                     .iter()
                     .map(|playlist| format!("{} ({} tracks)", playlist.name, playlist.song_count))
                     .collect::<Vec<_>>()
                     .join("\n");
-                format!("Available playlists:\n{list}")
+                Some(format!("Available playlists:\n{list}"))
             }
         }
         Command::Playlist(name) => {
@@ -557,27 +710,27 @@ async fn handle_command(
                 let playlist = &playlists[index];
                 let tracks = subsonic.playlist_tracks_by_id(&playlist.id).await?;
                 if tracks.is_empty() {
-                    return Ok(format!("Playlist {} is empty.", playlist.name));
+                    return Ok(Some(format!("Playlist {} is empty.", playlist.name)));
                 }
                 let count = tracks.len();
-                player.lock().await.queue.extend(tracks);
+                let mut state = player.lock().await;
+                state.queue.extend(tracks);
+                state.pending_selection = None;
                 should_start_player = true;
-                format!("Queued {count} tracks from playlist {}.", playlist.name)
+                Some(format!("Queued {count} tracks from playlist {}.", playlist.name))
             } else if playlists.is_empty() {
                 player.lock().await.pending_selection = None;
-                format!("No similar playlists found for '{name}'.")
+                Some(format!("No similar playlists found for '{name}'."))
             } else {
                 let response = format_playlist_results(&playlists, prefix);
                 player.lock().await.pending_selection =
                     Some(PendingSelection::Playlists(playlists));
-                response
+                Some(response)
             }
         }
-        Command::Help => {
-            format!(
-                "Commands: {prefix}play <track search>, {prefix}next <track search>, {prefix}disco <artist>, {prefix}playlist <name>, {prefix}pick <number>, {prefix}queue, {prefix}clear, {prefix}shuffle, {prefix}skip, {prefix}stop, {prefix}autoplay, {prefix}playlists."
-            )
-        }
+        Command::Help => Some(format!(
+            "Commands: {prefix}play <track search>, {prefix}next <track search>, {prefix}disco <artist>, {prefix}playlist <name>, {prefix}pick <number>, {prefix}queue, {prefix}clear, {prefix}shuffle, {prefix}skip, {prefix}stop, {prefix}autoplay, {prefix}playlists."
+        )),
     };
 
     if matches!(command, Command::ToggleAutoplay) {
@@ -611,20 +764,19 @@ async fn present_track_results(
     }
 
     let mut state = player.lock().await;
-    if let Some(index) = unique_exact_match(query, &tracks) {
+    let exact = unique_exact_match(query, &tracks);
+    let single = tracks.len() == 1;
+    if let Some(index) = exact.or(single.then_some(0)) {
         let track = tracks[index].clone();
-        let title = display_track(&track);
         state.pending_selection = None;
+        let (message, header) = queued_notice(&track, add_next, exact.is_some());
+        state.last_notice = Some((track.clone(), header));
         if add_next {
             state.queue.push_front(track);
-            (
-                format!("Exact match; added {title} to the front of the queue."),
-                true,
-            )
         } else {
             state.queue.push_back(track);
-            (format!("Exact match; queued {title}."), true)
         }
+        (message, true)
     } else {
         let response = format_search_results(&tracks, prefix, add_next);
         state.pending_selection = Some(PendingSelection::Tracks { tracks, add_next });
@@ -653,24 +805,34 @@ async fn pick_result(
             state.pending_selection = Some(pending);
             return Ok((format!("Choose a result from 1 to {result_count}."), false));
         }
+        state.selection_announcements.clear();
         pending
     };
 
+    apply_selection(pending, selection, subsonic, player.clone()).await
+}
+
+async fn apply_selection(
+    pending: PendingSelection,
+    selection: usize,
+    subsonic: &SubsonicClient,
+    player: Arc<Mutex<PlayerState>>,
+) -> Result<(String, bool)> {
     match pending {
         PendingSelection::Tracks {
             mut tracks,
             add_next,
         } => {
             let track = tracks.remove(selection - 1);
-            let title = display_track(&track);
+            let (message, header) = queued_notice(&track, add_next, false);
             let mut state = player.lock().await;
+            state.last_notice = Some((track.clone(), header));
             if add_next {
                 state.queue.push_front(track);
-                Ok((format!("Added {title} to the front of the queue."), true))
             } else {
                 state.queue.push_back(track);
-                Ok((format!("Queued {title}."), true))
             }
+            Ok((message, true))
         }
         PendingSelection::Artists(mut artists) => {
             let artist = artists.remove(selection - 1);
@@ -956,9 +1118,9 @@ fn format_now_playing_html(track: &Track, cover_mxc: Option<&str>) -> String {
     let details = format!("<b>{artist}</b><br><i>{title}</i><br><em>{album}</em>");
     match cover_mxc {
         Some(uri) => format!(
-            r#"<b>🎵 Now playing</b><br><table><tr><td><img src="{uri}" width="96" height="96" alt="Album cover"></td><td>{details}</td></tr></table>"#
+            r#"<b>🎵 Now playing:</b><br><table><tr><td><img src="{uri}" width="96" height="96" alt="Album cover"></td><td>{details}</td></tr></table>"#
         ),
-        None => format!("<b>🎵 Now playing</b><br>{details}"),
+        None => format!("<b>🎵 Now playing:</b><br>{details}"),
     }
 }
 
@@ -977,6 +1139,200 @@ fn format_reply_html(body: &str) -> String {
         header
     } else {
         format!("{header}<br>{rest}")
+    }
+}
+
+/// Wraps the numbered result lines of a selection announcement in a table so
+/// very long names scroll sideways instead of wrapping into a wall of text.
+/// The header stays bold above the table and the trailing hint lines stay
+/// plain below it; single-line bodies fall back to the plain reply format.
+fn format_selection_html(body: &str) -> String {
+    let mut lines = body.lines();
+    let Some(header) = lines.next() else {
+        return html_escape(body);
+    };
+    let header_html = if header.ends_with(':') {
+        format!("<b>{}</b>", html_escape(header))
+    } else {
+        html_escape(header)
+    };
+    let mut rows = Vec::new();
+    let mut trailing = Vec::new();
+    let mut in_results = true;
+    for line in lines {
+        let numbered = line
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+            && line.contains(". ");
+        if in_results && numbered {
+            rows.push(format!(
+                "<tr><td style=\"white-space:nowrap\">{}</td></tr>",
+                html_escape(line)
+            ));
+        } else {
+            in_results = false;
+            trailing.push(html_escape(line));
+        }
+    }
+    if rows.is_empty() {
+        return format_reply_html(body);
+    }
+    let table = format!(
+        "<div style=\"overflow-x:auto\"><table><tbody>{rows}</tbody></table></div>",
+        rows = rows.join("")
+    );
+    let trailing_html = trailing.join("<br>");
+    if trailing_html.is_empty() {
+        format!("{header_html}<br>{table}")
+    } else {
+        format!("{header_html}<br>{table}{trailing_html}")
+    }
+}
+
+async fn apply_selection_event(
+    event_id: &str,
+    selection: usize,
+    player: Arc<Mutex<PlayerState>>,
+    subsonic: &SubsonicClient,
+    matrix: &MatrixClient,
+    room_id: &str,
+) -> Option<bool> {
+    let pending = {
+        let mut state = player.lock().await;
+        let pending = state.selection_announcements.remove(event_id)?;
+        state.pending_selection = None;
+        pending
+    };
+    if selection > pending.len() {
+        let mut state = player.lock().await;
+        state
+            .selection_announcements
+            .insert(event_id.to_owned(), pending);
+        return None;
+    }
+    let outcome = apply_selection(pending, selection, subsonic, player.clone())
+        .await
+        .ok()?;
+    let html = {
+        let mut state = player.lock().await;
+        match state.last_notice.take() {
+            Some((track, header)) => {
+                let cover =
+                    match cover_mxc_for_track(subsonic, matrix, &mut state.cover_cache, &track)
+                        .await
+                    {
+                        Some(uri) => Some(uri),
+                        None => fallback_cover_mxc(matrix, &mut state.cover_cache).await,
+                    };
+                format_queued_html(&header, &track, cover.as_deref())
+            }
+            None => format_reply_html(&outcome.0),
+        }
+    };
+    match matrix
+        .send_formatted_message(room_id, &outcome.0, Some(&html))
+        .await
+    {
+        Ok(_event_id) => Some(outcome.1),
+        Err(error) => {
+            eprintln!("failed to report the selection in {room_id}: {error:#}");
+            None
+        }
+    }
+}
+
+async fn seed_selection_reactions(
+    matrix: &MatrixClient,
+    room_id: &str,
+    event_id: &str,
+    option_count: usize,
+) {
+    let keys: Vec<&'static str> = (1..=option_count.min(10))
+        .filter_map(reaction_key_for_index)
+        .collect();
+    // Fire the requests in order without awaiting each one, then await the
+    // responses together: the room receives the reactions in key order while
+    // the round-trips overlap instead of running serially.
+    let mut responses = Vec::with_capacity(keys.len());
+    for key in &keys {
+        match matrix.add_reaction(room_id, event_id, key).await {
+            Ok(response) => responses.push(Ok(response)),
+            Err(error) => {
+                eprintln!("failed to seed reaction {key} on {event_id}: {error:#}");
+                responses.push(Err(anyhow::anyhow!("request failed")));
+            }
+        }
+    }
+    for (key, response) in keys.iter().zip(responses) {
+        if let Err(error) = response {
+            eprintln!("failed to seed reaction {key} on {event_id}: {error:#}");
+            continue;
+        }
+        if let Err(error) = MatrixClient::event_id_from_response(response.unwrap()).await {
+            eprintln!("failed to seed reaction {key} on {event_id}: {error:#}");
+        }
+    }
+}
+
+fn reaction_key_for_index(index: usize) -> Option<&'static str> {
+    match index {
+        1 => Some("1️⃣"),
+        2 => Some("2️⃣"),
+        3 => Some("3️⃣"),
+        4 => Some("4️⃣"),
+        5 => Some("5️⃣"),
+        6 => Some("6️⃣"),
+        7 => Some("7️⃣"),
+        8 => Some("8️⃣"),
+        9 => Some("9️⃣"),
+        10 => Some("🔟"),
+        _ => None,
+    }
+}
+
+fn index_for_reaction_key(key: &str) -> Option<usize> {
+    match key {
+        "1️⃣" | "1" => Some(1),
+        "2️⃣" | "2" => Some(2),
+        "3️⃣" | "3" => Some(3),
+        "4️⃣" | "4" => Some(4),
+        "5️⃣" | "5" => Some(5),
+        "6️⃣" | "6" => Some(6),
+        "7️⃣" | "7" => Some(7),
+        "8️⃣" | "8" => Some(8),
+        "9️⃣" | "9" => Some(9),
+        "🔟" | "10" => Some(10),
+        _ => None,
+    }
+}
+
+fn selection_from_event(event: &MatrixEvent) -> Option<(String, usize)> {
+    match event.event_type.as_str() {
+        "m.reaction" => {
+            let relates = event.content.get("m.relates_to")?;
+            let event_id = relates.get("event_id").and_then(Value::as_str)?;
+            let key = relates.get("key").and_then(Value::as_str)?;
+            Some((event_id.to_owned(), index_for_reaction_key(key)?))
+        }
+        "m.poll.response" | "org.matrix.msc3381.poll.response" => {
+            let relates = event.content.get("m.relates_to")?;
+            let event_id = relates.get("event_id").and_then(Value::as_str)?;
+            let selections = event
+                .content
+                .get("m.selections")
+                .and_then(Value::as_array)
+                .or_else(|| {
+                    event
+                        .content
+                        .get("org.matrix.msc3381.poll.response")
+                        .and_then(|block| block.get("answers"))
+                        .and_then(Value::as_array)
+                })?;
+            let first = selections.first().and_then(Value::as_str)?;
+            Some((event_id.to_owned(), index_for_reaction_key(first)?))
+        }
+        _ => return None,
     }
 }
 
@@ -1122,15 +1478,17 @@ fn format_search_results(tracks: &[Track], prefix: &str, add_next: bool) -> Stri
             format!(
                 "{}. {} — {} ({})",
                 index + 1,
-                track.artist,
                 track.title,
+                track.artist,
                 track.album
             )
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let action = if add_next { "add it next" } else { "queue it" };
-    format!("Search results:\n{results}\nChoose a track to {action} with {prefix}pick <number>.")
+    let action = if add_next { "play next" } else { "add to queue" };
+    format!(
+        "🔍 Search results:\n{results}\nReact or type {prefix}pick <number> to {action}."
+    )
 }
 
 fn format_artist_results(artists: &[Artist], prefix: &str) -> String {
@@ -1140,7 +1498,9 @@ fn format_artist_results(artists: &[Artist], prefix: &str) -> String {
         .map(|(index, artist)| format!("{}. {}", index + 1, artist.name))
         .collect::<Vec<_>>()
         .join("\n");
-    format!("Similar artists:\n{results}\nChoose an artist with {prefix}pick <number>.")
+    format!(
+        "🎤 Similar artists:\n{results}\nReact or type {prefix}pick <number>."
+    )
 }
 
 fn format_playlist_results(playlists: &[Playlist], prefix: &str) -> String {
@@ -1157,7 +1517,51 @@ fn format_playlist_results(playlists: &[Playlist], prefix: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    format!("Similar playlists:\n{results}\nChoose a playlist with {prefix}pick <number>.")
+    format!(
+        "🎧 Similar playlists:\n{results}\nReact or type {prefix}pick <number>."
+    )
+}
+
+/// Plain-text body and bold header for a single-track queue confirmation,
+/// ordered song → artist → album like the selection lists.
+fn queued_notice(track: &Track, add_next: bool, exact: bool) -> (String, String) {
+    let description = format!("{} — {} ({})", track.title, track.artist, track.album);
+    let (prefix, suffix, header_suffix) = if add_next {
+        if exact {
+            (
+                "Exact match; added ",
+                " to the front of the queue.",
+                " to the front of the queue:",
+            )
+        } else {
+            ("Added ", " to the front of the queue.", " to the front of the queue:")
+        }
+    } else if exact {
+        ("Exact match; queued ", ".", ":")
+    } else {
+        ("Queued ", ".", ":")
+    };
+    (
+        format!("{prefix}{description}{suffix}"),
+        format!("📥 {}{}", prefix.trim_end(), header_suffix),
+    )
+}
+
+/// Embed-style confirmation for a queued track: bold header above a scrollable
+/// table whose cell stacks song, artist and album in order of importance.
+fn format_queued_html(header: &str, track: &Track, cover_mxc: Option<&str>) -> String {
+    let title = html_escape(&track.title);
+    let artist = html_escape(&track.artist);
+    let album = html_escape(&track.album);
+    let details = format!("<b>{title}</b><br>{artist}<br><em>{album}</em>");
+    match cover_mxc {
+        Some(uri) => format!(
+            "<b>{header}</b><br><div style=\"overflow-x:auto\"><table><tbody><tr><td><img src=\"{uri}\" width=\"96\" height=\"96\" alt=\"Album cover\"></td><td style=\"white-space:nowrap\">{details}</td></tr></tbody></table></div>"
+        ),
+        None => format!(
+            "<b>{header}</b><br><div style=\"overflow-x:auto\"><table><tbody><tr><td style=\"white-space:nowrap\">{details}</td></tr></tbody></table></div>"
+        ),
+    }
 }
 
 #[tokio::main]
@@ -1171,10 +1575,15 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_now_playing_html, format_reply_html, html_escape, parse_audio_max_bitrate_kbps,
-        similar_playlists, unique_exact_match, unique_name_match,
+        format_now_playing_html, format_queued_html, format_reply_html, format_selection_html,
+        html_escape, index_for_reaction_key, parse_audio_max_bitrate_kbps, present_track_results,
+        queued_notice, reaction_key_for_index, selection_from_event, similar_playlists,
+        unique_exact_match, unique_name_match, MatrixEvent, PendingSelection, PlayerState,
     };
     use matrixdrome::subsonic::{Playlist, Track};
+    use serde_json::json;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
 
     fn track(id: &str, artist: &str, title: &str) -> Track {
         Track {
@@ -1269,7 +1678,7 @@ mod tests {
     fn builds_an_embed_style_now_playing_message() {
         let track = track("1", "Kerrin Connolly", "Fly in My Room");
         let html = format_now_playing_html(&track, None);
-        assert!(html.starts_with("<b>🎵 Now playing</b>"));
+        assert!(html.starts_with("<b>🎵 Now playing:</b>"));
         assert!(html.contains("<b>Kerrin Connolly</b><br><i>Fly in My Room</i>"));
         assert!(!html.contains("<img"));
         assert!(!html.contains("<table"));
@@ -1305,5 +1714,136 @@ mod tests {
 
         let single = format_reply_html("Cleared 3 queued tracks.");
         assert_eq!(single, "Cleared 3 queued tracks.");
+    }
+
+    #[test]
+    fn maps_reaction_keys_and_poll_answer_ids_to_result_indices() {
+        assert_eq!(index_for_reaction_key("1️⃣"), Some(1));
+        assert_eq!(index_for_reaction_key("9️⃣"), Some(9));
+        assert_eq!(index_for_reaction_key("🔟"), Some(10));
+        assert_eq!(index_for_reaction_key("3"), Some(3));
+        assert_eq!(index_for_reaction_key("10"), Some(10));
+        assert_eq!(index_for_reaction_key("👍"), None);
+        assert_eq!(index_for_reaction_key("11"), None);
+    }
+
+    #[test]
+    fn reaction_keys_round_trip_with_result_indices() {
+        for index in 1..=10 {
+            let key = reaction_key_for_index(index).expect("key for index");
+            assert_eq!(index_for_reaction_key(key), Some(index));
+        }
+        assert_eq!(reaction_key_for_index(0), None);
+        assert_eq!(reaction_key_for_index(11), None);
+    }
+
+    #[test]
+    fn parses_reactions_into_selections() {
+        let reaction = MatrixEvent {
+            event_type: "m.reaction".to_owned(),
+            sender: "@user:example.org".to_owned(),
+            content: json!({
+                "m.relates_to": {"rel_type": "m.annotation", "event_id": "$abc", "key": "2️⃣"}
+            }),
+        };
+        assert_eq!(selection_from_event(&reaction), Some(("$abc".to_owned(), 2)));
+
+        let unrelated = MatrixEvent {
+            event_type: "m.reaction".to_owned(),
+            sender: "@user:example.org".to_owned(),
+            content: json!({
+                "m.relates_to": {"rel_type": "m.annotation", "event_id": "$abc", "key": "👍"}
+            }),
+        };
+        assert_eq!(selection_from_event(&unrelated), None);
+    }
+
+    #[test]
+    fn selection_html_wraps_results_in_a_scrollable_table() {
+        let body = "🔍 Search results:\n1. Alpha — One (A)\n2. Beta — Two (B)\nReact or type !pick <number> to add to queue.";
+        let html = format_selection_html(body);
+        assert!(html.starts_with("<b>🔍 Search results:</b>"));
+        assert!(html.contains(
+            "<div style=\"overflow-x:auto\"><table><tbody><tr><td style=\"white-space:nowrap\">1. Alpha — One (A)</td></tr><tr><td style=\"white-space:nowrap\">2. Beta — Two (B)</td></tr></tbody></table></div>"
+        ));
+        assert!(html.contains("</div>React or type !pick &lt;number&gt; to add to queue."));
+    }
+
+    #[test]
+    fn selection_html_falls_back_for_single_line_bodies() {
+        let body = "Exact match; queued Alpha — One.";
+        assert_eq!(format_selection_html(body), format_reply_html(body));
+    }
+
+    #[tokio::test]
+    async fn single_search_result_queues_without_a_selection() {
+        let player = Arc::new(Mutex::new(PlayerState::default()));
+        let tracks = vec![track("t1", "Alpha", "One")];
+        let (response, start) = present_track_results(&player, "query", tracks, "!", false).await;
+        assert_eq!(response, "Queued One — Alpha (Album).");
+        assert!(start);
+        let state = player.lock().await;
+        assert!(state.pending_selection.is_none());
+        assert_eq!(state.queue.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn single_search_result_adds_to_front_without_a_selection() {
+        let player = Arc::new(Mutex::new(PlayerState::default()));
+        let tracks = vec![track("t1", "Alpha", "One")];
+        let (response, start) = present_track_results(&player, "query", tracks, "!", true).await;
+        assert_eq!(response, "Added One — Alpha (Album) to the front of the queue.");
+        assert!(start);
+        let state = player.lock().await;
+        assert!(state.pending_selection.is_none());
+        assert_eq!(state.queue.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn multiple_search_results_keep_the_selection() {
+        let player = Arc::new(Mutex::new(PlayerState::default()));
+        let tracks = vec![track("t1", "Alpha", "One"), track("t2", "Beta", "Two")];
+        let (response, start) = present_track_results(&player, "query", tracks, "!", false).await;
+        assert!(response.starts_with("🔍 Search results:"));
+        assert!(!start);
+        let state = player.lock().await;
+        assert!(matches!(
+            state.pending_selection,
+            Some(PendingSelection::Tracks { .. })
+        ));
+    }
+
+    #[test]
+    fn queued_notice_orders_song_artist_album() {
+        let track = track("t1", "Alpha", "One");
+        let (text, header) = queued_notice(&track, false, false);
+        assert_eq!(text, "Queued One — Alpha (Album).");
+        assert_eq!(header, "📥 Queued:");
+        let (text, header) = queued_notice(&track, true, false);
+        assert_eq!(text, "Added One — Alpha (Album) to the front of the queue.");
+        assert_eq!(header, "📥 Added to the front of the queue:");
+        let (text, header) = queued_notice(&track, false, true);
+        assert_eq!(text, "Exact match; queued One — Alpha (Album).");
+        assert_eq!(header, "📥 Exact match; queued:");
+    }
+
+    #[test]
+    fn queued_html_stacks_song_artist_album_in_a_scrollable_table() {
+        let track = track("t1", "Alpha", "One");
+        let html = format_queued_html("Queued.", &track, None);
+        assert!(html.starts_with("<b>Queued.</b>"));
+        assert!(html.contains(
+            "<div style=\"overflow-x:auto\"><table><tbody><tr><td style=\"white-space:nowrap\"><b>One</b><br>Alpha<br><em>Album</em></td></tr></tbody></table></div>"
+        ));
+        assert!(!html.contains("<img"));
+    }
+
+    #[test]
+    fn queued_html_includes_the_cover_image_cell_when_art_exists() {
+        let track = track("t1", "Alpha", "One");
+        let html = format_queued_html("Queued.", &track, Some("mxc://example.org/abc"));
+        assert!(html.contains(
+            "<td><img src=\"mxc://example.org/abc\" width=\"96\" height=\"96\" alt=\"Album cover\"></td><td style=\"white-space:nowrap\"><b>One</b><br>Alpha<br><em>Album</em></td>"
+        ));
     }
 }
