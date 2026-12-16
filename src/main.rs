@@ -1302,11 +1302,10 @@ async fn apply_queue_page_event(
     }?;
 
     let (body, html, pages, new_page, emptied) = {
-        let mut state = player.lock().await;
+        let state = player.lock().await;
         let current = state.current.clone();
         let tracks: Vec<Track> = state.queue.iter().cloned().collect();
-        let total = tracks.len();
-        let pages = page_count(total, QUEUE_PAGE_SIZE);
+        let pages = page_count(tracks.len(), QUEUE_PAGE_SIZE);
         let new_page = advance_page(stored.page, direction, pages);
         let emptied = state.queue.is_empty() && state.current.is_none();
         let body = if emptied {
