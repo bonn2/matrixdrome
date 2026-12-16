@@ -114,6 +114,8 @@ struct PlayerState {
     selection_announcements: HashMap<String, PendingSelection>,
     last_notice: Option<(Track, String)>,
     queue_card: Option<QueueCard>,
+    playlist_listing: Option<Vec<Playlist>>,
+    playlist_card: Option<PlaylistCard>,
 }
 
 #[derive(Clone)]
@@ -432,15 +434,33 @@ async fn run() -> Result<()> {
                     || event.event_type == "org.matrix.msc3381.poll.response"
                 {
                     if let Some((target, direction)) = queue_arrow_direction(&event) {
-                        let is_card = {
+                        let is_queue_card = {
                             let state = player.lock().await;
                             state
                                 .queue_card
                                 .as_ref()
                                 .is_some_and(|card| card.event_id == target)
                         };
-                        if is_card {
+                        if is_queue_card {
                             apply_queue_page_event(
+                                &target,
+                                direction,
+                                player.clone(),
+                                &client,
+                                &room_id,
+                            )
+                            .await;
+                            continue;
+                        }
+                        let is_playlist_card = {
+                            let state = player.lock().await;
+                            state
+                                .playlist_card
+                                .as_ref()
+                                .is_some_and(|card| card.event_id == target)
+                        };
+                        if is_playlist_card {
+                            apply_playlist_page_event(
                                 &target,
                                 direction,
                                 player.clone(),
@@ -489,6 +509,7 @@ async fn run() -> Result<()> {
                 let mut register_selection = false;
                 let mut help_output = false;
                 let mut queue_output = false;
+                let mut playlist_output = false;
                 let result = match Command::parse(body, &prefix) {
                     Ok(Some(command)) => {
                         register_selection = matches!(
@@ -500,6 +521,7 @@ async fn run() -> Result<()> {
                         );
                         help_output = matches!(command, Command::Help);
                         queue_output = matches!(command, Command::Queue);
+                        playlist_output = matches!(command, Command::Playlists);
                         match handle_command(
                             &command,
                             &subsonic,
@@ -571,6 +593,13 @@ async fn run() -> Result<()> {
                                         QUEUE_PAGE_SIZE,
                                     )
                                 }
+                            } else if playlist_output {
+                                match state.playlist_listing.as_ref() {
+                                    Some(playlists) => {
+                                        format_playlists_html(playlists, 1, PLAYLIST_PAGE_SIZE)
+                                    }
+                                    None => format_reply_html(&result),
+                                }
                             } else {
                                 format_reply_html(&result)
                             }
@@ -606,6 +635,28 @@ async fn run() -> Result<()> {
                             queue_pagination_keys(pages)
                         } else {
                             state.queue_card = None;
+                            Vec::new()
+                        }
+                    };
+                    if !arrow_keys.is_empty() {
+                        seed_reactions(&client, &room_id, &event_id, &arrow_keys).await;
+                    }
+                }
+                if playlist_output {
+                    let arrow_keys = {
+                        let mut state = player.lock().await;
+                        let pages = state
+                            .playlist_listing
+                            .as_ref()
+                            .map_or(1, |playlists| {
+                                page_count(playlists.len(), PLAYLIST_PAGE_SIZE)
+                            });
+                        if pages > 1 {
+                            state.playlist_card =
+                                Some(PlaylistCard { event_id: event_id.clone(), page: 1 });
+                            queue_pagination_keys(pages)
+                        } else {
+                            state.playlist_card = None;
                             Vec::new()
                         }
                     };
@@ -735,12 +786,10 @@ async fn handle_command(
             if playlists.is_empty() {
                 Some("No playlists found.".to_owned())
             } else {
-                let list = playlists
-                    .iter()
-                    .map(|playlist| format!("{} ({} tracks)", playlist.name, playlist.song_count))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                Some(format!("Available playlists:\n{list}"))
+                let body = format_playlists_text(&playlists, 1, PLAYLIST_PAGE_SIZE);
+                let mut state = player.lock().await;
+                state.playlist_listing = Some(playlists);
+                Some(body)
             }
         }
         Command::Playlist(name) => {
@@ -1357,6 +1406,64 @@ async fn apply_queue_page_event(
     Some(())
 }
 
+/// Page the live playlist card: clamp the new page against the stored listing,
+/// rebuild the body and HTML, post the next page as a fresh message that
+/// becomes the live card, then seed the pagination arrows on it.
+async fn apply_playlist_page_event(
+    event_id: &str,
+    direction: i64,
+    player: Arc<Mutex<PlayerState>>,
+    matrix: &MatrixClient,
+    room_id: &str,
+) -> Option<()> {
+    let stored = {
+        let state = player.lock().await;
+        state
+            .playlist_card
+            .as_ref()
+            .filter(|card| card.event_id == event_id)
+            .cloned()
+    }?;
+
+    let (body, html, pages, new_page) = {
+        let state = player.lock().await;
+        let playlists = state.playlist_listing.clone()?;
+        let pages = page_count(playlists.len(), PLAYLIST_PAGE_SIZE);
+        let new_page = advance_page(stored.page, direction, pages);
+        let body = format_playlists_text(&playlists, new_page, PLAYLIST_PAGE_SIZE);
+        let html = format_playlists_html(&playlists, new_page, PLAYLIST_PAGE_SIZE);
+        (body, html, pages, new_page)
+    };
+
+    // Post the next page as a fresh message rather than editing in place, the
+    // same way the queue card does: the new card becomes the live one and
+    // arrows on older page messages are ignored because playlist_card moves on.
+    let new_event_id = match matrix
+        .send_formatted_message(room_id, &body, Some(&html))
+        .await
+    {
+        Ok(new_event_id) => new_event_id,
+        Err(error) => {
+            eprintln!("failed to page the playlist card in {room_id}: {error:#}");
+            return None;
+        }
+    };
+
+    {
+        let mut state = player.lock().await;
+        state.playlist_card = Some(PlaylistCard {
+            event_id: new_event_id.clone(),
+            page: new_page,
+        });
+    }
+
+    let keys = queue_pagination_keys(pages);
+    if !keys.is_empty() {
+        seed_reactions(matrix, room_id, &new_event_id, &keys).await;
+    }
+    Some(())
+}
+
 /// Fire reaction requests in order without awaiting each one, then await the
 /// responses together: the room receives the reactions in key order while the
 /// round-trips overlap instead of running serially.
@@ -1751,10 +1858,21 @@ fn format_help_html(prefix: &str) -> String {
 /// How many queued tracks appear per pagination page of the queue card.
 const QUEUE_PAGE_SIZE: usize = 10;
 
+/// How many playlists appear per pagination page of the playlist card.
+const PLAYLIST_PAGE_SIZE: usize = 10;
+
 /// The live queue card posted by `!queue`: the event the card lives on and the
 /// page currently shown, so ◀️/▶️ reactions can page it in place.
 #[derive(Clone)]
 struct QueueCard {
+    event_id: String,
+    page: usize,
+}
+
+/// The live playlist card posted by `!playlists`: the event the card lives on
+/// and the page currently shown, so ◀️/▶️ reactions can page it in place.
+#[derive(Clone)]
+struct PlaylistCard {
     event_id: String,
     page: usize,
 }
@@ -1775,9 +1893,10 @@ fn advance_page(page: usize, delta: i64, pages: usize) -> usize {
     next as usize
 }
 
-/// The pagination arrows seeded on a queue card: both arrows whenever the
-/// queue spans more than one page, none otherwise. Edge presses clamp, so the
-/// arrows stay visible rather than being added and removed per page.
+/// The pagination arrows seeded on a paginated card (queue or playlists):
+/// both arrows whenever the listing spans more than one page, none otherwise.
+/// Edge presses clamp, so the arrows stay visible rather than being added and
+/// removed per page.
 fn queue_pagination_keys(pages: usize) -> Vec<&'static str> {
     if pages > 1 {
         vec!["◀️", "▶️"]
@@ -1903,6 +2022,69 @@ fn format_queue_html(
     html
 }
 
+/// Plain-text playlist body: emoji header with the playlist count, the
+/// numbered page slice with track count and duration per row, and a page
+/// footer when the listing spans pages.
+fn format_playlists_text(playlists: &[Playlist], page: usize, page_size: usize) -> String {
+    let total = playlists.len();
+    let pages = page_count(total, page_size);
+    let page = page.clamp(1, pages);
+    let start = (page - 1) * page_size;
+    let mut lines = vec![format!("🎧 Playlists ({total}):")];
+    lines.extend(
+        playlists[start.min(total)..(start + page_size).min(total)]
+            .iter()
+            .enumerate()
+            .map(|(index, playlist)| {
+                format!(
+                    "{}. {} ({} tracks · {})",
+                    start + index + 1,
+                    playlist.name,
+                    playlist.song_count,
+                    format_duration(playlist.duration_seconds)
+                )
+            }),
+    );
+    if pages > 1 {
+        lines.push(format!("Page {page}/{pages}"));
+    }
+    lines.join("\n")
+}
+
+/// Embed-style playlist card: bold emoji header with the playlist count above
+/// a scrollable nowrap table of position/name/track-count/duration rows for
+/// the current page, and a page footer when the listing spans pages.
+fn format_playlists_html(playlists: &[Playlist], page: usize, page_size: usize) -> String {
+    let total = playlists.len();
+    let pages = page_count(total, page_size);
+    let page = page.clamp(1, pages);
+    let start = (page - 1) * page_size;
+    let header = format!("<b>🎧 Playlists ({total}):</b>");
+    let mut html = header;
+    let rows: Vec<String> = playlists[start.min(total)..(start + page_size).min(total)]
+        .iter()
+        .enumerate()
+        .map(|(index, playlist)| {
+            let position = start + index + 1;
+            format!(
+                "<tr><td style=\"white-space:nowrap\">{position}</td><td style=\"white-space:nowrap\">{}</td><td style=\"white-space:nowrap\">{} tracks</td><td style=\"white-space:nowrap\">{}</td></tr>",
+                html_escape(&playlist.name),
+                playlist.song_count,
+                format_duration(playlist.duration_seconds)
+            )
+        })
+        .collect();
+    html.push_str("<br>");
+    html.push_str(&format!(
+        "<div style=\"overflow-x:auto\"><table><tbody>{rows}</tbody></table></div>",
+        rows = rows.join("")
+    ));
+    if pages > 1 {
+        html.push_str(&format!("Page {page}/{pages}"));
+    }
+    html
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
@@ -1914,9 +2096,10 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        QUEUE_PAGE_SIZE, advance_page, format_duration, format_help_html, format_help_text,
-        format_now_playing_html, format_queue_html, format_queue_text, format_queued_html,
-        format_reply_html, format_selection_html, html_escape, index_for_reaction_key, page_count,
+        PLAYLIST_PAGE_SIZE, QUEUE_PAGE_SIZE, advance_page, format_duration, format_help_html,
+        format_help_text, format_now_playing_html, format_playlists_html, format_playlists_text,
+        format_queue_html, format_queue_text, format_queued_html, format_reply_html,
+        format_selection_html, html_escape, index_for_reaction_key, page_count,
         parse_audio_max_bitrate_kbps, present_track_results, queued_notice, queue_arrow_direction,
         queue_pagination_keys, queue_runtime, reaction_key_for_index, selection_from_event,
         similar_playlists, unique_exact_match, unique_name_match, MatrixEvent, PendingSelection,
@@ -1978,11 +2161,13 @@ mod tests {
                 id: "1".to_owned(),
                 name: "Jazz Favorites".to_owned(),
                 song_count: 12,
+                duration_seconds: 0,
             },
             Playlist {
                 id: "2".to_owned(),
                 name: "Heavy Metal".to_owned(),
                 song_count: 8,
+                duration_seconds: 0,
             },
         ];
         let matches = similar_playlists("Jazz Favourite", playlists);
@@ -2236,6 +2421,69 @@ mod tests {
         assert!(text.contains("1. Alpha — One"));
         assert!(text.contains("Page 1/2"));
         assert!(!text.contains("React"));
+    }
+
+    #[test]
+    fn playlists_text_pages_beyond_ten_with_a_page_footer() {
+        let playlists: Vec<Playlist> = (0..12)
+            .map(|index| Playlist {
+                id: format!("p{index}"),
+                name: format!("Playlist {index}"),
+                song_count: 5,
+                duration_seconds: 1234,
+            })
+            .collect();
+        let text = format_playlists_text(&playlists, 1, PLAYLIST_PAGE_SIZE);
+        assert!(text.starts_with("🎧 Playlists (12):\n"));
+        assert!(text.contains("1. Playlist 0 (5 tracks · 20:34)"));
+        assert!(text.contains("10. Playlist 9 (5 tracks · 20:34)"));
+        assert!(!text.contains("11. Playlist 10"));
+        assert!(text.contains("Page 1/2"));
+        let second = format_playlists_text(&playlists, 2, PLAYLIST_PAGE_SIZE);
+        assert!(second.contains("11. Playlist 10 (5 tracks · 20:34)"));
+        assert!(second.contains("12. Playlist 11 (5 tracks · 20:34)"));
+        assert!(second.contains("Page 2/2"));
+    }
+
+    #[test]
+    fn playlists_html_renders_a_scrollable_table_with_a_page_footer() {
+        let playlists: Vec<Playlist> = (0..12)
+            .map(|index| Playlist {
+                id: format!("p{index}"),
+                name: format!("Playlist {index}"),
+                song_count: 5,
+                duration_seconds: 1234,
+            })
+            .collect();
+        let first = format_playlists_html(&playlists, 1, PLAYLIST_PAGE_SIZE);
+        assert!(first.starts_with("<b>🎧 Playlists (12):</b>"));
+        assert!(first.contains(
+            "<div style=\"overflow-x:auto\"><table><tbody><tr><td style=\"white-space:nowrap\">1</td><td style=\"white-space:nowrap\">Playlist 0</td><td style=\"white-space:nowrap\">5 tracks</td><td style=\"white-space:nowrap\">20:34</td></tr>"
+        ));
+        assert!(first.contains("<td style=\"white-space:nowrap\">10</td>"));
+        assert!(!first.contains("<td style=\"white-space:nowrap\">11</td>"));
+        assert!(first.contains("</tbody></table></div>Page 1/2"));
+        let second = format_playlists_html(&playlists, 2, PLAYLIST_PAGE_SIZE);
+        assert!(second.contains("<td style=\"white-space:nowrap\">12</td>"));
+        assert!(second.contains("Page 2/2"));
+    }
+
+    #[test]
+    fn playlists_html_escapes_names_and_skips_the_footer_for_single_pages() {
+        let playlists = vec![Playlist {
+            id: "1".to_owned(),
+            name: "Jazz & <Blues>".to_owned(),
+            song_count: 8,
+            duration_seconds: 3661,
+        }];
+        let html = format_playlists_html(&playlists, 1, PLAYLIST_PAGE_SIZE);
+        assert!(html.contains("Jazz &amp; &lt;Blues&gt;"));
+        assert!(html.contains("<td style=\"white-space:nowrap\">1:01:01</td>"));
+        assert!(!html.contains("Page "));
+        let text = format_playlists_text(&playlists, 1, PLAYLIST_PAGE_SIZE);
+        assert!(text.starts_with("🎧 Playlists (1):\n"));
+        assert!(text.contains("Jazz & <Blues> (8 tracks · 1:01:01)"));
+        assert!(!text.contains("Page "));
     }
 
     #[test]

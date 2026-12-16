@@ -28,6 +28,7 @@ pub struct Playlist {
     pub id: String,
     pub name: String,
     pub song_count: u64,
+    pub duration_seconds: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -564,6 +565,10 @@ fn parse_playlist(value: &Value) -> Option<Playlist> {
             .get("songCount")
             .and_then(Value::as_u64)
             .unwrap_or_default(),
+        duration_seconds: value
+            .get("duration")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
     })
 }
 
@@ -590,14 +595,20 @@ mod tests {
 
     #[test]
     fn parses_playlist_metadata() {
-        let playlist = json!({"id": 9, "name": "Favorites", "songCount": 4});
+        let playlist = json!({"id": 9, "name": "Favorites", "songCount": 4, "duration": 1234});
         assert_eq!(
             parse_playlist(&playlist).unwrap(),
             super::Playlist {
                 id: "9".to_owned(),
                 name: "Favorites".to_owned(),
-                song_count: 4
+                song_count: 4,
+                duration_seconds: 1234
             }
+        );
+        let without_duration = json!({"id": 9, "name": "Favorites", "songCount": 4});
+        assert_eq!(
+            parse_playlist(&without_duration).unwrap().duration_seconds,
+            0
         );
     }
 
