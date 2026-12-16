@@ -1,6 +1,6 @@
 [package]
 name = "matrixdrome"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 description = "A Subsonic music bot for Matrix rooms and Element Call"
 license = "MIT"
