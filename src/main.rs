@@ -520,6 +520,7 @@ async fn run() -> Result<()> {
                 let mut queue_output = false;
                 let mut playlist_output = false;
                 let mut counted_output = false;
+                let mut autoplay_output = false;
                 let result = match Command::parse(body, &prefix) {
                     Ok(Some(command)) => {
                         register_selection = matches!(
@@ -534,6 +535,7 @@ async fn run() -> Result<()> {
                         playlist_output = matches!(command, Command::Playlists);
                         counted_output =
                             matches!(command, Command::Clear | Command::Stop | Command::Shuffle);
+                        autoplay_output = matches!(command, Command::ToggleAutoplay);
                         match handle_command(
                             &command,
                             &subsonic,
@@ -617,6 +619,8 @@ async fn run() -> Result<()> {
                                     .last_count_html
                                     .take()
                                     .unwrap_or_else(|| format_reply_html(&result))
+                            } else if autoplay_output {
+                                autoplay_notice(state.autoplay).1
                             } else {
                                 format_reply_html(&result)
                             }
@@ -795,14 +799,7 @@ async fn handle_command(
         Command::ToggleAutoplay => {
             let mut state = player.lock().await;
             state.autoplay = !state.autoplay;
-            Some(format!(
-                "Autoplay {}.",
-                if state.autoplay {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            ))
+            Some(autoplay_notice(state.autoplay).0)
         }
         Command::Playlists => {
             let playlists = subsonic.playlists().await?;
@@ -1834,6 +1831,18 @@ fn counted_notice(notice: &CountedNotice) -> (String, String) {
     }
 }
 
+/// Plain-text body and embed HTML for the autoplay toggle confirmation: the
+/// repeat emoji leads the line and the state word is bolded in the embed,
+/// with both forms produced from one place so they never drift apart.
+fn autoplay_notice(enabled: bool) -> (String, String) {
+    let word = if enabled { "enabled" } else { "disabled" };
+    let bold = if enabled { "<b>enabled</b>" } else { "<b>disabled</b>" };
+    (
+        format!("🔁 Autoplay {word}."),
+        format!("🔁 Autoplay {bold}."),
+    )
+}
+
 /// The help command table: name, argument hint and one-line description in
 /// display order, shared by the plain-text and HTML help formatters.
 fn command_entries(prefix: &str) -> Vec<(String, &'static str, &'static str)> {
@@ -2140,14 +2149,14 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        PLAYLIST_PAGE_SIZE, QUEUE_PAGE_SIZE, advance_page, counted_notice, format_duration,
-        format_help_html, format_help_text, format_now_playing_html, format_playlists_html,
-        format_playlists_text, format_queue_html, format_queue_text, format_queued_html,
-        format_reply_html, format_selection_html, html_escape, index_for_reaction_key, page_count,
-        parse_audio_max_bitrate_kbps, present_track_results, queued_notice, queue_arrow_direction,
-        queue_pagination_keys, queue_runtime, reaction_key_for_index, selection_from_event,
-        similar_playlists, unique_exact_match, unique_name_match, CountedNotice, MatrixEvent,
-        PendingSelection, PlayerState,
+        PLAYLIST_PAGE_SIZE, QUEUE_PAGE_SIZE, advance_page, autoplay_notice, counted_notice,
+        format_duration, format_help_html, format_help_text, format_now_playing_html,
+        format_playlists_html, format_playlists_text, format_queue_html, format_queue_text,
+        format_queued_html, format_reply_html, format_selection_html, html_escape,
+        index_for_reaction_key, page_count, parse_audio_max_bitrate_kbps, present_track_results,
+        queued_notice, queue_arrow_direction, queue_pagination_keys, queue_runtime,
+        reaction_key_for_index, selection_from_event, similar_playlists, unique_exact_match,
+        unique_name_match, CountedNotice, MatrixEvent, PendingSelection, PlayerState,
     };
     use matrixdrome::subsonic::{Playlist, Track};
     use serde_json::json;
@@ -2415,6 +2424,16 @@ mod tests {
         let (text, html) = counted_notice(&CountedNotice::Cleared(0));
         assert_eq!(text, "🧹 Cleared 0 queued tracks.");
         assert_eq!(html, "🧹 Cleared <code>0</code> queued tracks.");
+    }
+
+    #[test]
+    fn autoplay_notice_bolds_the_state_behind_a_leading_emoji() {
+        let (text, html) = autoplay_notice(true);
+        assert_eq!(text, "🔁 Autoplay enabled.");
+        assert_eq!(html, "🔁 Autoplay <b>enabled</b>.");
+        let (text, html) = autoplay_notice(false);
+        assert_eq!(text, "🔁 Autoplay disabled.");
+        assert_eq!(html, "🔁 Autoplay <b>disabled</b>.");
     }
 
     #[test]
