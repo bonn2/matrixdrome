@@ -116,6 +116,7 @@ struct PlayerState {
     queue_card: Option<QueueCard>,
     playlist_listing: Option<Vec<Playlist>>,
     playlist_card: Option<PlaylistCard>,
+    last_count_html: Option<String>,
 }
 
 #[derive(Clone)]
@@ -133,6 +134,14 @@ impl PendingSelection {
             Self::Playlists(playlists) => playlists.len(),
         }
     }
+}
+
+/// Which counted command confirmation is being reported, carrying the track
+/// count so the plain-text body and the embed HTML stay in lockstep.
+enum CountedNotice {
+    Cleared(usize),
+    Stopped(usize),
+    Shuffled(usize),
 }
 
 #[derive(Clone)]
@@ -510,6 +519,7 @@ async fn run() -> Result<()> {
                 let mut help_output = false;
                 let mut queue_output = false;
                 let mut playlist_output = false;
+                let mut counted_output = false;
                 let result = match Command::parse(body, &prefix) {
                     Ok(Some(command)) => {
                         register_selection = matches!(
@@ -522,6 +532,8 @@ async fn run() -> Result<()> {
                         help_output = matches!(command, Command::Help);
                         queue_output = matches!(command, Command::Queue);
                         playlist_output = matches!(command, Command::Playlists);
+                        counted_output =
+                            matches!(command, Command::Clear | Command::Stop | Command::Shuffle);
                         match handle_command(
                             &command,
                             &subsonic,
@@ -600,6 +612,11 @@ async fn run() -> Result<()> {
                                     }
                                     None => format_reply_html(&result),
                                 }
+                            } else if counted_output {
+                                state
+                                    .last_count_html
+                                    .take()
+                                    .unwrap_or_else(|| format_reply_html(&result))
                             } else {
                                 format_reply_html(&result)
                             }
@@ -736,12 +753,16 @@ async fn handle_command(
             let mut state = player.lock().await;
             let cleared = state.queue.len();
             state.queue.clear();
-            Some(format!("Cleared {cleared} queued tracks."))
+            let (text, html) = counted_notice(&CountedNotice::Cleared(cleared));
+            state.last_count_html = Some(html);
+            Some(text)
         }
         Command::Shuffle => {
             let mut state = player.lock().await;
             state.queue.make_contiguous().shuffle(&mut rand::rng());
-            Some(format!("Shuffled {} queued tracks.", state.queue.len()))
+            let (text, html) = counted_notice(&CountedNotice::Shuffled(state.queue.len()));
+            state.last_count_html = Some(html);
+            Some(text)
         }
         Command::Skip => {
             let mut state = player.lock().await;
@@ -767,7 +788,9 @@ async fn handle_command(
             if let Some(cancellation) = &state.cancellation {
                 cancellation.cancel();
             }
-            Some(format!("Stopped playback and cleared {stopped} queued tracks."))
+            let (text, html) = counted_notice(&CountedNotice::Stopped(stopped));
+            state.last_count_html = Some(html);
+            Some(text)
         }
         Command::ToggleAutoplay => {
             let mut state = player.lock().await;
@@ -1790,6 +1813,27 @@ fn format_queued_html(header: &str, track: &Track, cover_mxc: Option<&str>) -> S
     }
 }
 
+/// Plain-text body and embed HTML for a counted command confirmation
+/// (!clear, !stop, !shuffle): a relevant emoji leads the line and the track
+/// count is wrapped in a code block, with both forms produced from one place
+/// so they never drift apart.
+fn counted_notice(notice: &CountedNotice) -> (String, String) {
+    match notice {
+        CountedNotice::Cleared(count) => (
+            format!("🧹 Cleared {count} queued tracks."),
+            format!("🧹 Cleared <code>{count}</code> queued tracks."),
+        ),
+        CountedNotice::Stopped(count) => (
+            format!("⏹️ Stopped playback and cleared {count} queued tracks."),
+            format!("⏹️ Stopped playback and cleared <code>{count}</code> queued tracks."),
+        ),
+        CountedNotice::Shuffled(count) => (
+            format!("🔀 Shuffled {count} queued tracks."),
+            format!("🔀 Shuffled <code>{count}</code> queued tracks."),
+        ),
+    }
+}
+
 /// The help command table: name, argument hint and one-line description in
 /// display order, shared by the plain-text and HTML help formatters.
 fn command_entries(prefix: &str) -> Vec<(String, &'static str, &'static str)> {
@@ -2096,14 +2140,14 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        PLAYLIST_PAGE_SIZE, QUEUE_PAGE_SIZE, advance_page, format_duration, format_help_html,
-        format_help_text, format_now_playing_html, format_playlists_html, format_playlists_text,
-        format_queue_html, format_queue_text, format_queued_html, format_reply_html,
-        format_selection_html, html_escape, index_for_reaction_key, page_count,
+        PLAYLIST_PAGE_SIZE, QUEUE_PAGE_SIZE, advance_page, counted_notice, format_duration,
+        format_help_html, format_help_text, format_now_playing_html, format_playlists_html,
+        format_playlists_text, format_queue_html, format_queue_text, format_queued_html,
+        format_reply_html, format_selection_html, html_escape, index_for_reaction_key, page_count,
         parse_audio_max_bitrate_kbps, present_track_results, queued_notice, queue_arrow_direction,
         queue_pagination_keys, queue_runtime, reaction_key_for_index, selection_from_event,
-        similar_playlists, unique_exact_match, unique_name_match, MatrixEvent, PendingSelection,
-        PlayerState,
+        similar_playlists, unique_exact_match, unique_name_match, CountedNotice, MatrixEvent,
+        PendingSelection, PlayerState,
     };
     use matrixdrome::subsonic::{Playlist, Track};
     use serde_json::json;
@@ -2352,6 +2396,25 @@ mod tests {
         let (text, header) = queued_notice(&track, false, true);
         assert_eq!(text, "Exact match; queued One — Alpha (Album).");
         assert_eq!(header, "📥 Exact match; queued:");
+    }
+
+    #[test]
+    fn counted_notices_lead_with_an_emoji_and_code_wrap_the_count() {
+        let (text, html) = counted_notice(&CountedNotice::Cleared(3));
+        assert_eq!(text, "🧹 Cleared 3 queued tracks.");
+        assert_eq!(html, "🧹 Cleared <code>3</code> queued tracks.");
+        let (text, html) = counted_notice(&CountedNotice::Stopped(12));
+        assert_eq!(text, "⏹️ Stopped playback and cleared 12 queued tracks.");
+        assert_eq!(
+            html,
+            "⏹️ Stopped playback and cleared <code>12</code> queued tracks."
+        );
+        let (text, html) = counted_notice(&CountedNotice::Shuffled(7));
+        assert_eq!(text, "🔀 Shuffled 7 queued tracks.");
+        assert_eq!(html, "🔀 Shuffled <code>7</code> queued tracks.");
+        let (text, html) = counted_notice(&CountedNotice::Cleared(0));
+        assert_eq!(text, "🧹 Cleared 0 queued tracks.");
+        assert_eq!(html, "🧹 Cleared <code>0</code> queued tracks.");
     }
 
     #[test]
