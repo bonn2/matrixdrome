@@ -23,6 +23,7 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY .cargo/ .cargo/
 COPY vendor/livekit/ vendor/livekit/
 COPY src/ src/
+COPY assets/ assets/
 
 ENV CARGO_BUILD_JOBS=1 \
     CC=clang-21 \
