@@ -14,6 +14,7 @@ pub struct Track {
     pub artist: String,
     pub album: String,
     pub duration_seconds: u64,
+    pub cover_art: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +28,7 @@ pub struct Playlist {
     pub id: String,
     pub name: String,
     pub song_count: u64,
+    pub duration_seconds: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -233,6 +235,32 @@ impl SubsonicClient {
             bail!("Subsonic audio request returned HTTP {}", response.status());
         }
         Ok(response)
+    }
+
+    pub async fn cover_art_bytes(&self, cover_id: &str, size: u32) -> Result<Vec<u8>> {
+        let endpoint = self
+            .endpoint("getCoverArt", &[("id", cover_id), ("size", &size.to_string())])?;
+        let response = self.http.get(endpoint).send().await.map_err(|_| {
+            anyhow::anyhow!("Subsonic cover art request failed before receiving a response")
+        })?;
+        if !response.status().is_success() {
+            bail!("Subsonic cover art request returned HTTP {}", response.status());
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        if content_type.contains("json") || content_type.contains("xml") {
+            bail!(
+                "Subsonic cover art request returned a {content_type} error envelope instead of image bytes"
+            );
+        }
+        let bytes = response.bytes().await.map_err(|_| {
+            anyhow::anyhow!("Subsonic cover art response body could not be read")
+        })?;
+        Ok(bytes.to_vec())
     }
 
     pub async fn playlists(&self) -> Result<Vec<Playlist>> {
@@ -518,6 +546,7 @@ fn parse_track(value: &Value) -> Option<Track> {
             .get("duration")
             .and_then(Value::as_u64)
             .unwrap_or_default(),
+        cover_art: string_field(value, "coverArt"),
     })
 }
 
@@ -536,6 +565,10 @@ fn parse_playlist(value: &Value) -> Option<Playlist> {
             .get("songCount")
             .and_then(Value::as_u64)
             .unwrap_or_default(),
+        duration_seconds: value
+            .get("duration")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
     })
 }
 
@@ -550,23 +583,32 @@ mod tests {
 
     #[test]
     fn parses_single_and_multiple_subsonic_results() {
-        let single = json!({"id": "1", "title": "Song", "artist": "Artist"});
+        let single =
+            json!({"id": "1", "title": "Song", "artist": "Artist", "coverArt": "art-1"});
         let many = json!([single.clone(), {"id": "2", "title": "Other"}]);
 
-        assert_eq!(parse_track(all_or_many(&single)[0]).unwrap().title, "Song");
+        let parsed = parse_track(all_or_many(&single)[0]).unwrap();
+        assert_eq!(parsed.title, "Song");
+        assert_eq!(parsed.cover_art.as_deref(), Some("art-1"));
         assert_eq!(all_or_many(&many).len(), 2);
     }
 
     #[test]
     fn parses_playlist_metadata() {
-        let playlist = json!({"id": 9, "name": "Favorites", "songCount": 4});
+        let playlist = json!({"id": 9, "name": "Favorites", "songCount": 4, "duration": 1234});
         assert_eq!(
             parse_playlist(&playlist).unwrap(),
             super::Playlist {
                 id: "9".to_owned(),
                 name: "Favorites".to_owned(),
-                song_count: 4
+                song_count: 4,
+                duration_seconds: 1234
             }
+        );
+        let without_duration = json!({"id": 9, "name": "Favorites", "songCount": 4});
+        assert_eq!(
+            parse_playlist(&without_duration).unwrap().duration_seconds,
+            0
         );
     }
 
@@ -590,6 +632,7 @@ mod tests {
             artist: "Nirvana".to_owned(),
             album: "Nevermind".to_owned(),
             duration_seconds: 301,
+            cover_art: None,
         }];
         assert_eq!(
             rank_similar_tracks("Smelps Like Teen Spirit", tracks)[0].title,
@@ -601,6 +644,7 @@ mod tests {
             artist: "The Beatles".to_owned(),
             album: "With the Beatles".to_owned(),
             duration_seconds: 180,
+            cover_art: None,
         }];
         assert_eq!(
             rank_similar_tracks("All My Roving The Beatles", reversed)[0].title,
